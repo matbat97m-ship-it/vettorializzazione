@@ -39,7 +39,9 @@ Stessa procedura già fatta per "Punti in DXF" (app `CSVtoDXF`):
    - `icon`: `https://matbat97m-ship-it.github.io/vettorializzazione/icon.svg`
 
    Restano come sono `extensionType` (`["project"]`), `scope` (`["connect"]`) e i campi a `null`.
-4. Premi **Authorize for production**: l'estensione compare nel menu dei progetti.
+4. Premi **Authorize for production**.
+5. In Trimble Connect apri il progetto, vai in *Impostazioni → App e funzionalità → Aggiungi personalizzato*, scegli **ID app** e incolla il Client ID dell'app (si legge in *Credentials & grant type*). L'estensione compare nell'elenco come abilitata e nel menu del progetto. Va fatto una volta per ogni progetto in cui serve.
+6. La prima volta che si preme "Dal progetto" o "Salva nel progetto", Connect apre una finestra di accesso Trimble per autorizzare l'estensione a leggere i file: va completata, con i popup di `web.connect.trimble.com` consentiti.
 
 ## 3. Come si usa
 
