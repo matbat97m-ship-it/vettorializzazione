@@ -1,0 +1,7 @@
+{
+  "title": "Vettorializzazione",
+  "description": "Dalle slice di una nuvola di punti (DXF) e dalla nuvola campionata (LAS) alla pianta in DXF: muri, finestre, porte e zone da controllare",
+  "icon": "https://matbat97m-ship-it.github.io/vettorializzazione/icon.svg",
+  "url": "https://matbat97m-ship-it.github.io/vettorializzazione/index.html",
+  "extensionType": ["project"]
+}
