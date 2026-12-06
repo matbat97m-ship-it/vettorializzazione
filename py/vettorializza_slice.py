@@ -89,6 +89,8 @@ NOMINALI_MURI = [  # (chiave, etichetta, nome interno)
     ("muro_2", "Spessore muro 2", "MURO_2"),
     ("muro_3", "Spessore muro 3", "MURO_3"),
     ("muro_4", "Spessore muro 4", "MURO_4"),
+    ("muro_5", "Spessore muro 5", "MURO_5"),
+    ("muro_6", "Spessore muro 6", "MURO_6"),
     ("muro_perimetrale", "Spessore muri perimetrali (voce delle versioni precedenti)", "PERIMETRALE"),
 ]
 NOMINALI_APERTURE = [   # il nome interno comincia con il genere: PORTA oppure FINESTRA
@@ -329,7 +331,7 @@ def unione_intervalli(iv):
 
 class Seg:
     __slots__ = ("p0", "p1", "cls", "pts", "rms", "dev", "rug", "nome", "rimosso", "s", "c",
-                 "u0", "u1", "lock0", "lock1", "accoppiato", "interno", "irregolare", "ricostr",
+                 "u0", "u1", "lock0", "lock1", "accoppiato", "interno", "irregolare", "ricostr", "principale",
                  "cat", "lq", "tagli", "occ", "vol")
 
     def __init__(self, cls, pts):
@@ -340,6 +342,7 @@ class Seg:
         self.accoppiato = False
         self.interno = False    # elemento dentro un locale (non e' un muro)
         self.irregolare = False  # punti troppo dispersi per essere una faccia di muro
+        self.principale = False  # piano principale del muro scelto a meta' altezza
         self.ricostr = []       # tratti ricostruiti: intervalli (u0, u1)
         self.cat = "MURO"       # MURO / CANDIDATO / ARREDO / SOLO_ALTA / FALSO (solo con piu' slice)
         self.vol = None         # profilo verticale dal volume campionato, se disponibile
@@ -770,20 +773,62 @@ def elabora(slices, par, log=print, volume=None):
     # armadio o un pannello si fermano prima e sopra di loro, dal lato da cui si vedono, non c'e' soffitto.
     if volume is not None and multi:
         from volume import giudica
-        z_alta, z_pav = float(quote[Q_ALTA]), par["quota_pavimento"]
-        n_falsi = n_promossi = 0
-        for s in segs:
-            if s.rimosso or s.irregolare or s.u1 - s.u0 < 0.30:
-                continue
+        z_alta, z_pav = float(quote[Q_ALTA]), par.get("quota_pavimento")
+        if z_pav is None:                       # il piano puo' non essere a quota zero: lo si legge dalla nuvola
+            z_pav = volume.pavimento(float(min(quote)))
+            log(f"  pavimento a quota {z_pav:.2f} m, la nuvola finisce a quota {volume.cima():.2f} m")
+        n_falsi = n_promossi = n_piani = 0
+
+        def _estremi(s):
             e, nn = E[s.cls], N[s.cls]
-            a = origine + s.u0 * e + (s.s * s.u0 + s.c) * nn
-            b = origine + s.u1 * e + (s.s * s.u1 + s.c) * nn
+            return (origine + s.u0 * e + (s.s * s.u0 + s.c) * nn, origine + s.u1 * e + (s.s * s.u1 + s.c) * nn)
+
+        def _sovr(s, t):
+            return max(0.0, min(s.u1, t.u1) - max(s.u0, t.u0))
+
+        # Piano principale del muro. Una faccia vista a meta' altezza ma non in alto, che ha sopra di se'
+        # (entro 15 cm) una faccia vista in alto, e' lo stesso muro: in alto c'e' una trave, un cassonetto
+        # o una fascia che sporge. Comanda il piano che occupa la maggior parte dell'altezza.
+        regolare = bool(par.get("muri_allineati"))      # regole nate sull'edificio regolare: solo in quel modo
+        for s in segs:
+            if not regolare or s.rimosso or s.cat != "CANDIDATO" or s.u1 - s.u0 < 0.30:
+                continue
+            um = (s.u0 + s.u1) / 2
+            vm = s.s * um + s.c
+            sopra = [t for t in segs if t is not s and not t.rimosso and t.cls == s.cls
+                     and t.cat in ("MURO", "SOLO_ALTA") and abs(t.s * um + t.c - vm) <= 0.15 and _sovr(s, t) > 0]
+            if sum(_sovr(s, t) for t in sopra) < 0.5 * (s.u1 - s.u0):
+                continue
+            a, b = _estremi(s)
+            v = volume.faccia(a, b, float(quote[Q_MEDIA]), z_pav)
+            if v["h_su"] - z_pav >= 0.6 * (z_alta - z_pav) and v["cop_giu"] >= 0.5:
+                s.cat, s.vol, s.irregolare = "MURO", v, False
+                s.principale = True
+                n_piani += 1
+                for t in sopra:
+                    if _sovr(s, t) >= 0.5 * (t.u1 - t.u0):
+                        t.rimosso = True
+
+        for s in segs:
+            if s.rimosso or s.u1 - s.u0 < 0.30 or getattr(s, "principale", False):
+                continue
+            if s.irregolare and s.cat not in ("MURO", "SOLO_ALTA"):
+                continue
+            a, b = _estremi(s)
             if s.cat in ("MURO", "SOLO_ALTA"):
                 v = s.vol = volume.faccia(a, b, z_alta, z_pav)
                 vero, h_sof = giudica(v, z_alta, par["soffitto_tol"], par["muro_sopra_min"],
                                       sopra_certo=par["muro_sopra_certo"])
+                if s.irregolare:
+                    # faccia poco regolare (infissi, canaline, mobili addossati): se sale fino al soffitto
+                    # ed e' piena sotto la slice alta e' comunque un muro
+                    if regolare and vero and (v["cop_giu"] >= 0.40 or v["cop_1m"] >= 0.60):
+                        s.irregolare = False
+                        s.cat = "MURO"
+                        n_promossi += 1
+                    continue
                 if s.cat == "SOLO_ALTA":
-                    if vero and v["cop_giu"] >= 0.40:
+                    if vero and (v["cop_giu"] >= 0.40 or v["cop_1m"] >= 0.60):
                         s.cat = "MURO"                      # vista solo in alto ma continua fino a terra
                         n_promossi += 1
                     continue
@@ -819,7 +864,36 @@ def elabora(slices, par, log=print, volume=None):
                     al.add("MACCHINARIO", (a + b) / 2 - origine,
                            f"Faccia di {s.u1 - s.u0:.2f} m che arriva a quota {v['h_su']:.1f} m ({sof}): "
                            f"macchinario, armadio o parete bassa? Tolta dai muri")
-        log(f"  volume: {n_falsi} facce tolte dai muri, {n_promossi} confermate come muro")
+        # Seconda possibilita': una faccia scartata che sta a uno spessore nominale da una faccia di muro
+        # e sale fino al soffitto e' l'altra faccia di quel muro.
+        nomi_sp = sorted(set(nom_muri.values()))
+        n_coppie = 0
+        if nomi_sp:
+            muri_ok = [m for m in segs if not m.rimosso and m.cat == "MURO" and not m.irregolare]
+            for t in segs:
+                if t.rimosso or (t.cat == "MURO" and not t.irregolare) or t.u1 - t.u0 < 0.50:
+                    continue
+                um = (t.u0 + t.u1) / 2
+                vt = t.s * um + t.c
+                tot = 0.0
+                for m in muri_ok:
+                    if m.cls != t.cls or m is t:
+                        continue
+                    d = abs(m.s * um + m.c - vt)
+                    if min(abs(d - x) for x in nomi_sp) <= par["tol_spessore"]:
+                        tot += _sovr(t, m)
+                if tot < 0.5 * (t.u1 - t.u0):
+                    continue
+                a, b = _estremi(t)
+                in_alto = t.lq[Q_ALTA] >= 0.2 * (t.u1 - t.u0)
+                zq = z_alta if in_alto else float(quote[Q_MEDIA])
+                v = volume.faccia(a, b, zq, z_pav)
+                vero, _h = giudica(v, zq, par["soffitto_tol"], par["muro_sopra_min"], sopra_certo=par["muro_sopra_certo"])
+                if vero and (in_alto or v["h_su"] - z_pav >= 0.6 * (z_alta - z_pav)):
+                    t.cat, t.irregolare, t.vol = "MURO", False, v
+                    n_coppie += 1
+        log(f"  volume: {n_falsi} facce tolte dai muri, {n_promossi} confermate come muro, "
+            f"{n_piani} piani principali scelti a meta' altezza, {n_coppie} seconde facce ritrovate con lo spessore")
 
     # ---- ortogonalita': i muri sono quasi sempre a 90 gradi tra loro --------------------------
     # telaio ortogonale dell'edificio; una faccia corta vi si aggancia con tolleranza larga, una media
@@ -849,6 +923,20 @@ def elabora(slices, par, log=print, volume=None):
             um = (s.u0 + s.u1) / 2
             s.c += (s.s - sn) * um          # ruota attorno al punto medio
             s.s = sn
+
+    # fotografia delle facce prima dell'accoppiamento: la ricostruzione per spessori (edificio regolare)
+    # riparte da qui, non dalle facce gia' tagliate dalle aperture e spostate dagli spessori
+    class _Foto:
+        __slots__ = ("cls", "u0", "u1", "s", "c", "cat", "irregolare", "rimosso", "lq", "vol")
+
+    foto = []
+    if par.get("muri_allineati") and par.get("foto_facce", 1):
+        for s_ in segs:
+            f_ = _Foto()
+            for k_ in _Foto.__slots__:
+                setattr(f_, k_, getattr(s_, k_, None))
+            f_.lq = None if f_.lq is None else list(f_.lq)
+            foto.append(f_)
 
     def e_muro_seg(s):
         return s.cat in ("MURO", "CANDIDATO") and not s.irregolare
@@ -1956,12 +2044,37 @@ def elabora(slices, par, log=print, volume=None):
         assi.append((m["a"] * e + asse(m, m["a"]) * nn, m["b"] * e + asse(m, m["b"]) * nn,
                      m["nome"], m["tn"], m["t"], m["agganciato"]))
 
-    # ---- facciate modulari
-    linee, aperture = regolarizza_moduli(linee, aperture, E, ang_t, par, al, log,
-                                         q_media=Q_MEDIA if multi and nq >= 3 else None)
+    # ---- edificio regolare: i muri si ricostruiscono dagli spessori del questionario
+    rc = None
+    if par.get("muri_allineati") and nom_muri and multi and nq >= 3:
+        import ricostruisci as _rc
+        _vol = None
+        if volume is not None:
+            from volume import giudica as _giudica
+            _za = float(quote[Q_ALTA])
+            _zp = par.get("quota_pavimento")
+            _zp = volume.pavimento(float(min(quote))) if _zp is None else _zp
 
-    # ---- chiusura finale degli spigoli
-    linee, chiusi_pt = chiudi_spigoli(linee, P, par, al, q_alta=Q_ALTA if multi else None, log=log)
+            def _sale(pa, pb):
+                v = volume.faccia(origine + pa, origine + pb, _za, _zp)
+                vero, _h = _giudica(v, _za, par["soffitto_tol"], par["muro_sopra_min"], sopra_certo=par["muro_sopra_certo"])
+                if vero and v["cop_1m"] >= 0.5:
+                    return True
+                # in alto puo' esserci un cassonetto o una veletta: basta che la faccia occupi quasi tutta l'altezza
+                v = volume.faccia(origine + pa, origine + pb, float(quote[Q_MEDIA]), _zp)
+                return bool(v["cop_giu"] >= 0.5 and v["h_su"] - _zp >= 0.7 * (_za - _zp))
+            _vol = dict(volume=volume, origine=origine, z_pav=_zp, z_alta=_za, sale=_sale)
+        rc = _rc.ricostruisci(foto or segs, E, N, P, Qi, Q_ALTA, Q_MEDIA, Q_BASSA, par, nom_muri, nom_ap, log, vol=_vol)
+        linee = [l for l in linee if l[2] != "MURI"] + [(a, b, "MURI", False, False, None) for a, b in rc["linee"]]
+        aperture = rc["aperture"]
+        chiusi_pt = []
+    else:
+        # ---- facciate modulari
+        linee, aperture = regolarizza_moduli(linee, aperture, E, ang_t, par, al, log,
+                                             q_media=Q_MEDIA if multi and nq >= 3 else None)
+
+        # ---- chiusura finale degli spigoli
+        linee, chiusi_pt = chiudi_spigoli(linee, P, par, al, q_alta=Q_ALTA if multi else None, log=log)
 
     # ---- riseghe: si evidenziano, non si interpretano
     pieno = {}
@@ -1970,7 +2083,7 @@ def elabora(slices, par, log=print, volume=None):
             pieno[id(segs[i])] = N[m["cls"]]
         for i in m["hi"]:
             pieno[id(segs[i])] = -N[m["cls"]]
-    riseghe = trova_riseghe(linee, par["risega_min"], par["risega_max"], pieno=pieno)
+    riseghe = rc["riseghe"] if rc else trova_riseghe(linee, par["risega_min"], par["risega_max"], pieno=pieno)
     for r in riseghe:
         if r["tipo"] == "SPORGENZA":
             al.add("RISEGA", r["centro"],
@@ -1981,7 +2094,12 @@ def elabora(slices, par, log=print, volume=None):
                    f"Risega di {r['scarto'] * 100:.1f} cm tra due tratti della stessa parete "
                    f"(pilastro, cambio di spessore, mazzetta?): decide il tecnico")
 
-    senza_punti, fuori_nuvola = controlla_muri(linee, P, par)
+    if rc:      # spalle delle aperture e testate dei muri non hanno mai punti: non si segnalano, e nemmeno i ritagli
+        senza_punti, fuori_nuvola = controlla_muri(
+            linee, P, dict(par, controllo_min=max(par["controllo_min"], 0.20)),
+            lung_min=max(nom_muri.values()) + 0.07)
+    else:
+        senza_punti, fuori_nuvola = controlla_muri(linee, P, par)
     log(f"  controllo sulla nuvola: {len(senza_punti)} tratti senza punti, {len(fuori_nuvola)} tratti scostati")
 
     return dict(origine=origine, P=P, Qi=Qi, quote=quote, resto=resto, linee=linee, aperture=aperture,
@@ -1989,7 +2107,7 @@ def elabora(slices, par, log=print, volume=None):
                 assi=assi, cerchi=cerchi, cerchi_oggetti=cerchi_oggetti, coppie=coppie,
                 alert=[a for a in al.compatta() if not (a[0] == "ESTREMO_LIBERO" and len(chiusi_pt) and float(
                     np.min(np.linalg.norm(np.array(chiusi_pt) - a[1], axis=1))) <= 0.03)],
-                polilinee=unisci_polilinee(linee), muri=muri, riseghe=riseghe)
+                polilinee=unisci_polilinee(linee), muri=muri, riseghe=riseghe, ricostruzione=rc)
 
 
 def regolarizza_moduli(linee, aperture, E, ang_t, par, al, log=print, q_media=None):
@@ -2740,7 +2858,7 @@ def chiudi_spigoli(linee, P, par, al, q_alta=None, log=print):
     return [tuple(l) for l in L if id(l) not in morti and np.linalg.norm(l[1] - l[0]) > 1e-4], punti
 
 
-def controlla_muri(linee, P, par):
+def controlla_muri(linee, P, par, lung_min=0.03):
     """Confronta ogni linea di muro con i punti delle slice. Restituisce due elenchi di rettangoli
     (quattro vertici ciascuno):
       - senza punti: tratti di muro che non hanno punti vicino (ricreati per chiudere il disegno);
@@ -2756,7 +2874,7 @@ def controlla_muri(linee, P, par):
             continue
         a, b = np.asarray(l[0], float), np.asarray(l[1], float)
         L = float(np.linalg.norm(b - a))
-        if L < 0.03:
+        if L < lung_min:
             continue
         n = max(2, int(L / passo) + 1)
         t = np.linspace(0, 1, n)
@@ -3261,7 +3379,15 @@ DEFAULT = dict(
     arrotonda_fuori_standard=0.01,   # le misure fuori standard si arrotondano a questo passo [m] (0 = no)
     risega_min=0.015,       # scarto minimo tra due tratti paralleli per parlare di risega [m]
     risega_max=0.10,        # scarto massimo: oltre e' la forma del muro, non una risega [m]
-    quota_pavimento=0.0,    # quota del pavimento nell'UCS (lo zero e' sulla soglia di ingresso) [m]
+    tol_apertura_regolare=0.05,   # edificio regolare: tolleranza di aggancio delle aperture (telai e coprifili) [m]
+    prolunga_max=6.0,       # edificio regolare: un muro nascosto dagli arredi si prolunga fino al muro che incontra [m]
+    porta_min=0.65,         # edificio regolare: larghezza minima di una porta [m]
+    debole_max=0.5,         # edificio regolare: una faccia vista a una sola quota (non in alto) per meno di cosi' si scarta
+    altezza_davanzale=None, # edificio regolare: altezza del davanzale dal pavimento, se nota [m]
+    muri_allineati=0,       # 1 = edificio regolare: muri allineati e ortogonali, ricostruiti dagli spessori nominali
+    allinea_tol=0.02,       # facce parallele entro questa distanza vanno sulla stessa retta [m]
+    incrocio_max=0.40,      # distanza entro cui la testata di un muro si appoggia al muro perpendicolare [m]
+    quota_pavimento=None,   # quota del pavimento nell'UCS; None = letta dalla nuvola campionata [m]
     muro_sopra_min=1.0,     # con il volume: e' muro se continua almeno cosi' sopra la slice alta [m]
     soffitto_tol=0.40,      # con il volume: oppure se arriva al soffitto entro questa tolleranza [m]
     ortogonale=1,           # 1 = aggancia le facce al telaio ortogonale dell'edificio, 0 = no

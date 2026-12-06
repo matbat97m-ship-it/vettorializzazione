@@ -21,6 +21,20 @@ class Volume:
             m = (ij >= 0).all(1) & (ij < self.n).all(1) & (k >= 0) & (k < self.nz)
             self.vox[ij[m, 0], ij[m, 1], k[m]] = True
             self.punti += int(m.sum())
+        self.strati = self.vox.sum((0, 1))                # voxel occupati per fascia di quota
+
+    def pavimento(self, z_sotto):
+        """Quota del pavimento: la fascia orizzontale piu' piena sotto la quota data."""
+        k = self.iz(z_sotto)
+        if k < 1 or self.strati[:k].max() == 0:
+            return float(z_sotto)
+        j = int(np.argmax(self.strati[:k]))
+        return float(self.z0 + (j + 0.5) * self.dz)
+
+    def cima(self):
+        """Quota a cui finisce la nuvola (l'ultima fascia con una quantita' di punti apprezzabile)."""
+        ok = np.nonzero(self.strati >= 0.01 * max(1, self.strati.max()))[0]
+        return float(self.z0 + (ok[-1] + 1) * self.dz) if len(ok) else float("nan")
 
     def iz(self, z):
         return int(np.clip(np.floor((z - self.z0) / self.dz), 0, self.nz - 1))
@@ -59,6 +73,7 @@ class Volume:
             k += 1
         h_su = self.z0 + (top + 1) * self.dz if cov[ia] >= soglia or top > ia else z_alta
         cop_giu = float(cov[ip:ia + 1].mean())
+        cop_1m = float(cov[max(ip, ia - int(round(1.0 / self.dz))):ia + 1].mean())   # nel metro sotto la slice
         # lati: pavimento visibile e quota della prima cosa sopra la slice alta
         ipav = self.iz(z_pav + 0.25)
         ris = {}
@@ -77,7 +92,8 @@ class Volume:
         # soffitto: quello dei due lati piu' vicino alla quota a cui la faccia finisce
         v = [x[1] for x in ris.values() if np.isfinite(x[1])]
         h_sof = min(v, key=lambda q: abs(q - h_su)) if v else np.nan
-        return dict(L=L, h_su=float(h_su), cop_giu=cop_giu, lato=lato, h_sof=h_sof,
+        return dict(L=L, h_su=float(h_su), cop_giu=cop_giu, cop_1m=cop_1m, lato=lato, h_sof=h_sof,
+                    tetto=bool(h_su >= self.cima() - 0.15),
                     pav=(ris[1][0], ris[-1][0]), sof=(ris[1][1], ris[-1][1]), cov=cov)
 
 
@@ -95,8 +111,10 @@ def giudica(v, z_rif, tol=0.40, sopra_min=1.0, distacco_max=2.5, sopra_certo=2.0
     sale = v["h_su"] - z_rif >= sopra_min
     if v["h_su"] - z_rif >= sopra_certo:        # sale molto: muro anche se sopra continua in vetro o arretra
         return True, float(min(sof, key=lambda q: abs(q - v["h_su"]))) if sof else float("nan")
-    if not sof:
-        return bool(sale), float("nan")
+    if not sof:                                 # esterno: conta quanto sale, o se arriva dove finisce la nuvola
+        return bool(sale or v.get("tetto")), float("nan")
     vicino = min(sof, key=lambda q: abs(q - v["h_su"]))
-    vero = abs(vicino - v["h_su"]) <= tol or (sale and vicino - v["h_su"] <= distacco_max)
+    # arriva al soffitto, oppure lo supera (controsoffitto, trave, nuvola tagliata poco sopra): e' un muro;
+    # un macchinario si ferma sotto e sopra ha aria
+    vero = v["h_su"] >= vicino - tol or v.get("tetto") or (sale and vicino - v["h_su"] <= distacco_max)
     return bool(vero), float(vicino)
