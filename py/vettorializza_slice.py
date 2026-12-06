@@ -82,7 +82,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-VERSIONE = "0.5"
+VERSIONE = "0.6"
 
 NOMINALI_MURI = [  # (chiave, etichetta, nome interno)
     ("muro_1", "Spessore muro 1", "MURO_1"),
@@ -411,6 +411,12 @@ def elabora(slices, par, log=print, volume=None):
     slices = sorted(slices, key=lambda a: float(np.median(a[:, 2])))
     nq = len(slices)
     multi = nq >= 2
+    # edificio regolare (muri allineati e ortogonali, ricostruiti per spessore): servono tre slice, la nuvola
+    # campionata e almeno uno spessore nel questionario; altrimenti si segue il percorso normale
+    modo_regolare = bool(par.get("muri_allineati")) and bool(nom_muri) and nq >= 3 and volume is not None
+    if par.get("muri_allineati") and not modo_regolare:
+        log("  edificio regolare non applicabile (servono tre slice, la nuvola campionata e gli spessori dei muri): "
+            "si segue il percorso normale")
     quote = [float(np.median(a[:, 2])) for a in slices]
     Q_ALTA = nq - 1
     Q_MEDIA = nq // 2 if nq >= 3 else 0
@@ -789,7 +795,7 @@ def elabora(slices, par, log=print, volume=None):
         # Piano principale del muro. Una faccia vista a meta' altezza ma non in alto, che ha sopra di se'
         # (entro 15 cm) una faccia vista in alto, e' lo stesso muro: in alto c'e' una trave, un cassonetto
         # o una fascia che sporge. Comanda il piano che occupa la maggior parte dell'altezza.
-        regolare = bool(par.get("muri_allineati"))      # regole nate sull'edificio regolare: solo in quel modo
+        regolare = modo_regolare                        # regole nate sull'edificio regolare: solo in quel modo
         for s in segs:
             if not regolare or s.rimosso or s.cat != "CANDIDATO" or s.u1 - s.u0 < 0.30:
                 continue
@@ -930,7 +936,7 @@ def elabora(slices, par, log=print, volume=None):
         __slots__ = ("cls", "u0", "u1", "s", "c", "cat", "irregolare", "rimosso", "lq", "vol")
 
     foto = []
-    if par.get("muri_allineati") and par.get("foto_facce", 1):
+    if modo_regolare and par.get("foto_facce", 1):
         for s_ in segs:
             f_ = _Foto()
             for k_ in _Foto.__slots__:
@@ -2046,7 +2052,7 @@ def elabora(slices, par, log=print, volume=None):
 
     # ---- edificio regolare: i muri si ricostruiscono dagli spessori del questionario
     rc = None
-    if par.get("muri_allineati") and nom_muri and multi and nq >= 3:
+    if modo_regolare:
         import ricostruisci as _rc
         _vol = None
         if volume is not None:
@@ -3436,7 +3442,7 @@ def main():
     for k, et, _ in NOMINALI_APERTURE + NOMINALI_MURI:
         ap.add_argument("--" + k.replace("_", "-"), type=float, help=et + " [m]")
     for k, v in DEFAULT.items():
-        ap.add_argument("--" + k.replace("_", "-"), type=type(v), help=f"(default {v})")
+        ap.add_argument("--" + k.replace("_", "-"), type=float if v is None else type(v), help=f"(default {v})")
     a = ap.parse_args()
 
     par = dict(DEFAULT)

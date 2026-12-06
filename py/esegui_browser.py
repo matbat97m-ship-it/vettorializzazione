@@ -55,13 +55,15 @@ def esegui(cartella, parametri_json="{}", log=print):
     ris = V.elabora(slices, par, log=log, volume=volume)
     conta = V.scrivi_dxf_consegna(os.path.join(cartella, "risultato.dxf"), ris, par["scala"])
     quote = [round(float(q), 2) for q in ris["quote"]] if ris.get("quote") is not None else []
+    rc = ris.get("ricostruzione")                # edificio regolare: i muri sono quelli ricostruiti per spessore
+    muri = [dict(tn=m["t"]) for m in rc["muri"]] if rc else ris["muri"]
     return json.dumps(dict(
-        versione=V.VERSIONE, quote=quote, layer=conta, muri=len(ris["muri"]),
+        versione=V.VERSIONE, quote=quote, layer=conta, muri=len(muri), regolare=bool(rc),
         finestre=sum(1 for a in ris["aperture"] if a["tipo"].startswith("FINESTRA")),
         porte=sum(1 for a in ris["aperture"] if not a["tipo"].startswith("FINESTRA")),
         aperture=[dict(tipo="finestra" if a["tipo"].startswith("FINESTRA") else "porta",
                        larghezza=round(float(a["largh"]), 3)) for a in ris["aperture"]],
-        spessori=sorted(round(float(m["tn"]), 3) for m in ris["muri"]),
+        spessori=sorted(round(float(m["tn"]), 3) for m in muri),
         con_volume=volume is not None))
 
 
