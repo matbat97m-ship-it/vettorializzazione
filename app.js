@@ -4,7 +4,7 @@
  * Da tre slice orizzontali di una nuvola di punti (DXF di punti esportati da Trimble RealWorks) e,
  * se c'e', dalla nuvola del piano campionata a 2 cm (LAS non compresso) produce la pianta in DXF.
  *
- * 1. Si compila il questionario (spessori dei muri, larghezze di finestre e porte).
+ * 1. Si compila il questionario (spessori dei muri, larghezze di finestre e porte, edificio regolare o no).
  * 2. Si scelgono i file tra quelli del progetto Trimble Connect, oppure dal computer.
  * 3. Il calcolo gira nel browser, su questo computer: i file vengono letti a pezzi e l'algoritmo
  *    (lo stesso codice Python della riga di comando, cartella py/) gira con Pyodide in un worker.
@@ -18,7 +18,7 @@
 (function () {
   "use strict";
 
-  var VERSIONE = "1";            // cambia a ogni modifica: evita che il browser usi file vecchi
+  var VERSIONE = "2";            // cambia a ogni modifica: evita che il browser usi file vecchi
   var ESTENSIONI_SLICE = /\.dxf$/i;
   var ESTENSIONI_NUVOLA = /\.las$/i;
 
@@ -36,6 +36,7 @@
 
   var VOCI = [
     ["muro_1", "Muro 1"], ["muro_2", "Muro 2"], ["muro_3", "Muro 3"], ["muro_4", "Muro 4"],
+    ["muro_5", "Muro 5"], ["muro_6", "Muro 6"],
     ["finestra_1", "Finestra 1"], ["finestra_2", "Finestra 2"], ["finestra_3", "Finestra 3"], ["finestra_4", "Finestra 4"],
     ["porta_1", "Porta 1"], ["porta_2", "Porta 2"], ["porta_3", "Porta 3"], ["porta_4", "Porta 4"]
   ];
@@ -59,6 +60,9 @@
     var s = numeroCm(el("q-scostamento").value);
     if (s === null || isNaN(s) || s > 50) throw new Error("Scostamento massimo non valido: scrivi i centimetri, per esempio 3.");
     par.scostamento_max = s / 100;
+    // Edificio regolare: muri allineati e ad angolo retto, ricostruiti dagli spessori scritti sopra.
+    // Servono tre slice, la nuvola campionata e almeno uno spessore: altrimenti il calcolo segue il percorso normale.
+    par.muri_allineati = el("q-regolare").checked ? 1 : 0;
     return par;
   }
 
@@ -67,6 +71,7 @@
     try {
       var dati = {};
       VOCI.concat([["scostamento"]]).forEach(function (v) { dati[v[0]] = el("q-" + v[0]).value; });
+      dati.regolare = el("q-regolare").checked ? "1" : "0";
       window.localStorage.setItem("vettorializzazione.questionario", JSON.stringify(dati));
     } catch (e) { /* memoria del browser non disponibile: non importa */ }
   }
@@ -74,7 +79,10 @@
   function ripristinaQuestionario() {
     try {
       var dati = JSON.parse(window.localStorage.getItem("vettorializzazione.questionario") || "{}");
-      Object.keys(dati).forEach(function (k) { if (el("q-" + k) && dati[k] !== "") el("q-" + k).value = dati[k]; });
+      Object.keys(dati).forEach(function (k) {
+        if (k === "regolare") { el("q-regolare").checked = dati[k] !== "0"; return; }
+        if (el("q-" + k) && dati[k] !== "") el("q-" + k).value = dati[k];
+      });
     } catch (e) { /* come sopra */ }
   }
 
@@ -868,8 +876,11 @@
     }
     var l = r.layer || {};
     var ap = r.aperture || [];
+    riga("Versione dell'algoritmo", r.versione || "");
     riga("Quote delle slice", (r.quote || []).map(function (q) { return q.toFixed(2) + " m"; }).join(", "));
     riga("Nuvola campionata", r.con_volume ? "usata per togliere i falsi muri" : "non usata");
+    riga("Modo di calcolo", r.regolare ? "edificio regolare: muri ricostruiti dagli spessori del questionario"
+      : "percorso normale" + (el("q-regolare").checked ? " (per l'edificio regolare servono tre slice, la nuvola campionata e gli spessori)" : ""));
     riga("Layer MURI", (l.MURI || 0) + " polilinee; spessori: " + conta(r.spessori || [], "cm"));
     riga("Layer FINESTRE", conta(ap.filter(function (a) { return a.tipo === "finestra"; }).map(function (a) { return a.larghezza; }), "cm"));
     riga("Layer PORTE", conta(ap.filter(function (a) { return a.tipo === "porta"; }).map(function (a) { return a.larghezza; }), "cm"));
@@ -935,9 +946,9 @@
 
   function creaQuestionario() {
     var gruppi = [
-      ["Spessore dei muri (cm)", "muro"],
-      ["Larghezza delle finestre (cm)", "finestra"],
-      ["Larghezza delle porte, vano murario (cm)", "porta"]
+      ["Spessore dei muri (cm)", "muro", 6],
+      ["Larghezza delle finestre (cm)", "finestra", 4],
+      ["Larghezza delle porte, vano murario (cm)", "porta", 4]
     ];
     var dove = el("questionario");
     gruppi.forEach(function (g) {
@@ -947,7 +958,7 @@
       campo.appendChild(titolo);
       var riga = document.createElement("div");
       riga.className = "riga";
-      for (var i = 1; i <= 4; i++) {
+      for (var i = 1; i <= g[2]; i++) {
         var etichetta = document.createElement("label");
         etichetta.appendChild(document.createTextNode(i + " "));
         var ingresso = document.createElement("input");

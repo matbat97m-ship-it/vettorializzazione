@@ -144,6 +144,13 @@
     <p class="nota">Scrivi i valori in centimetri. Lascia vuote le voci che non servono: le misure che non rientrano entro 3 cm in una voce restano quelle misurate.</p>
     <div id="questionario"></div>
     <fieldset>
+      <legend>Tipo di edificio</legend>
+      <div class="riga">
+        <label><input type="checkbox" id="q-regolare" checked> Edificio regolare: muri allineati tra loro e ad angolo retto</label>
+      </div>
+      <p class="nota">Con questa voce i muri vengono ricostruiti a partire dagli spessori scritti sopra: facce accoppiate per spessore, muri nascosti dagli arredi prolungati fino al muro che incontrano, porte e finestre cercate nella nuvola dentro lo spessore dei muri. Servono tre slice, la nuvola campionata e almeno uno spessore. Toglila per capannoni, muri obliqui o curvi e edifici irregolari.</p>
+    </fieldset>
+    <fieldset>
       <legend>Controllo sulla nuvola</legend>
       <div class="riga">
         <label>Scostamento massimo dai punti (cm) <input type="text" inputmode="decimal" id="q-scostamento" class="numero" value="3" autocomplete="off"></label>
@@ -207,6 +214,6 @@
 
     <p id="versione" class="nota"></p>
   </main>
-  <script src="app.js?v=1"></script>
+  <script src="app.js?v=2"></script>
 </body>
 </html>

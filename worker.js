@@ -12,7 +12,7 @@
 
 // Versione di Pyodide: per cambiarla basta questa riga (elenco su https://pyodide.org).
 var PYODIDE = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/";
-var CODICE = ["vettorializza_slice.py", "volume.py", "leggi_punti.py", "esegui_browser.py"];
+var CODICE = ["vettorializza_slice.py", "ricostruisci.py", "volume.py", "leggi_punti.py", "esegui_browser.py"];
 var MARGINE = 1.5;   // metri attorno alle slice entro cui si tengono i punti della nuvola
 
 var python = null;        // promessa di Pyodide pronto
