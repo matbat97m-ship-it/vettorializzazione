@@ -33,6 +33,7 @@
     code { background: var(--sfondo-tenue); padding: 1px 5px; border-radius: 3px; font-size: 13px; }
     .nota { color: var(--secondario); font-size: 13px; }
     .errore { color: var(--rosso); }
+    .nota.avviso { color: var(--rosso); }
 
     .zona-file {
       display: block;
@@ -159,9 +160,20 @@
     </fieldset>
 
     <h2>2. File</h2>
-    <p class="nota">Tre slice in DXF di punti (in qualsiasi ordine: la quota si legge dai punti) e la nuvola del piano campionata a 2 cm, in LAS non compresso, nello stesso sistema di coordinate.</p>
+    <p class="nota">Tre slice in DXF di punti (in qualsiasi ordine: la quota si legge dai punti) e la nuvola del piano campionata a 2 cm o più fitta, in LAS non compresso, nello stesso sistema di coordinate. Oppure solo la nuvola: le sezioni le taglia il programma.</p>
     <div id="posti"></div>
     <p id="senza-nuvola" class="nota" hidden>Senza la nuvola campionata il calcolo funziona lo stesso, ma non può togliere i falsi muri (macchinari, arredi alti).</p>
+    <p id="solo-nuvola" class="nota" hidden>Senza slice il programma analizza prima la nuvola (pavimento, altezza dei soffitti, davanzali, architravi, fasce ingombre di oggetti) e poi sceglie da solo dove tagliare le tre sezioni. Le altezze scelte, con il motivo, compaiono nel riepilogo e nel registro.</p>
+    <fieldset>
+      <legend>Sezioni ricavate dalla nuvola (solo se non scegli le slice)</legend>
+      <div class="riga">
+        <label>Bassa <input type="text" inputmode="decimal" class="numero" id="q-sez-bassa" placeholder="auto"></label>
+        <label>Media <input type="text" inputmode="decimal" class="numero" id="q-sez-media" placeholder="auto"></label>
+        <label>Alta <input type="text" inputmode="decimal" class="numero" id="q-sez-alta" placeholder="auto"></label>
+        <label>Spessore <input type="text" inputmode="decimal" class="numero" id="q-sez-spessore" placeholder="10"></label>
+      </div>
+      <p class="nota">Lascia vuote le altezze: le sceglie il programma dopo aver analizzato la nuvola. Scrivile solo se vuoi imporle tu (centimetri dal pavimento; anche una sola, le altre restano automatiche). Bassa: sotto i davanzali. Media: fra davanzale e architrave. Alta: sopra porte e finestre ma sotto travi e cassonetti. Spessore: 10 cm se resta vuoto.</p>
+    </fieldset>
     <div id="navigatore" class="navigatore" hidden>
       <p id="nav-titolo" class="nav-titolo"></p>
       <p id="nav-percorso" class="nav-percorso"></p>
@@ -214,6 +226,6 @@
 
     <p id="versione" class="nota"></p>
   </main>
-  <script src="app.js?v=2"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>

@@ -18,7 +18,7 @@
 (function () {
   "use strict";
 
-  var VERSIONE = "2";            // cambia a ogni modifica: evita che il browser usi file vecchi
+  var VERSIONE = "4";            // cambia a ogni modifica: evita che il browser usi file vecchi
   var ESTENSIONI_SLICE = /\.dxf$/i;
   var ESTENSIONI_NUVOLA = /\.las$/i;
 
@@ -63,6 +63,22 @@
     // Edificio regolare: muri allineati e ad angolo retto, ricostruiti dagli spessori scritti sopra.
     // Servono tre slice, la nuvola campionata e almeno uno spessore: altrimenti il calcolo segue il percorso normale.
     par.muri_allineati = el("q-regolare").checked ? 1 : 0;
+    // Sezioni ricavate dalla nuvola (usate solo se non si scelgono le slice): altezze dal pavimento in centimetri.
+    // Vuote = le sceglie il programma dopo aver analizzato le altezze dell'edificio (soffitti, davanzali, architravi).
+    var sezioni = [["sez-bassa", "sezione_bassa", "Sezione bassa", null], ["sez-media", "sezione_media", "Sezione media", null],
+                   ["sez-alta", "sezione_alta", "Sezione alta", null], ["sez-spessore", "sezione_spessore", "Spessore delle sezioni", 10]];
+    sezioni.forEach(function (v) {
+      var testo = String(el("q-" + v[0]).value || "").trim().replace(",", ".");
+      if (testo === "") { if (v[3] !== null) par[v[1]] = v[3] / 100; return; }
+      var n = Number(testo);
+      if (!isFinite(n) || n <= 0 || n > 1000) throw new Error(v[2] + ": \"" + testo + "\" non è una misura valida in centimetri.");
+      par[v[1]] = n / 100;
+    });
+    var date = [par.sezione_bassa, par.sezione_media, par.sezione_alta].filter(function (q) { return q !== undefined; });
+    for (var i = 1; i < date.length; i++) {
+      if (date[i - 1] >= date[i]) throw new Error("Le altezze delle sezioni devono crescere: bassa, media, alta.");
+    }
+    if (par.sezione_spessore > 0.5) throw new Error("Spessore delle sezioni: al massimo 50 centimetri.");
     return par;
   }
 
@@ -72,6 +88,7 @@
       var dati = {};
       VOCI.concat([["scostamento"]]).forEach(function (v) { dati[v[0]] = el("q-" + v[0]).value; });
       dati.regolare = el("q-regolare").checked ? "1" : "0";
+      ["sez-bassa", "sez-media", "sez-alta", "sez-spessore"].forEach(function (k) { dati[k] = el("q-" + k).value; });
       window.localStorage.setItem("vettorializzazione.questionario", JSON.stringify(dati));
     } catch (e) { /* memoria del browser non disponibile: non importa */ }
   }
@@ -104,6 +121,60 @@
   var inCorso = false;      // elaborazione in corso
   var risultato = null;     // { nome, dxf (Uint8Array), riepilogo }
 
+  // Numero massimo di punti della nuvola campionata. Nel browser ogni punto occupa 12 byte (tre coordinate),
+  // quindi il limite dipende dalla memoria del computer: navigator.deviceMemory la da' in GB (al massimo 8,
+  // solo in Chrome ed Edge). E' una stima prudente: oltre il limite la nuvola viene diradata mentre si legge.
+  var BYTE_PER_PUNTO = 12;
+  function massimoPunti() {
+    var gb = Number(navigator.deviceMemory) || 0;
+    if (gb >= 8) return 100e6;
+    if (gb >= 4) return 40e6;
+    if (gb > 0) return 15e6;
+    return 40e6;                 // memoria non dichiarata dal browser: valore prudente
+  }
+
+  function milioni(n) {
+    if (n >= 1e6) return (n / 1e6).toLocaleString("it-IT", { maximumFractionDigits: n >= 1e7 ? 0 : 1 }) + " milioni";
+    return Math.round(n).toLocaleString("it-IT");
+  }
+
+  // Punti di un LAS del computer: si leggono dall'intestazione (i primi 375 byte), senza aprire tutto il file.
+  function contaPuntiLas(file) {
+    if (!file || !file.slice || !file.slice(0, 1).arrayBuffer) return Promise.resolve(null);
+    return file.slice(0, 375).arrayBuffer().then(function (b) {
+      if (b.byteLength < 227) return null;
+      var v = new DataView(b);
+      if (String.fromCharCode(v.getUint8(0), v.getUint8(1), v.getUint8(2), v.getUint8(3)) !== "LASF") return null;
+      var punti = v.getUint32(107, true);
+      if (v.getUint8(25) >= 4 && v.getUint16(94, true) >= 375 && b.byteLength >= 255) {
+        var grande = Number(v.getBigUint64(247, true));
+        if (grande > 0) punti = grande;
+      }
+      return punti > 0 ? punti : null;
+    }).catch(function () { return null; });
+  }
+
+  // Riga sotto il posto della nuvola: massimo di punti e punti della nuvola scelta.
+  function mostraLimiteNuvola() {
+    var dove = el("limite-nuvola");
+    if (!dove) return;
+    var massimo = massimoPunti();
+    var s = scelte.nuvola;
+    var testo = "Massimo per questo computer: circa " + milioni(massimo) + " di punti (" + BYTE_PER_PUNTO +
+      " byte per punto nella memoria del browser" + (navigator.deviceMemory ? "" : "; il browser non dichiara la memoria, il valore è prudente") +
+      "). Entro questo limite una nuvola più fitta, per esempio a 1 cm, dà sezioni più dettagliate.";
+    var troppi = false;
+    if (s && s.punti) {
+      troppi = s.punti > massimo;
+      testo = "Questa nuvola: " + (s.punti_stimati ? "circa " : "") + milioni(s.punti) + " di punti" +
+        (s.punti_stimati ? " (stima dalla dimensione del file)" : "") + ". " +
+        (troppi ? "Supera il massimo: verrà diradata da sola mentre viene letta, tenendo un punto ogni " +
+          Math.pow(2, Math.ceil(Math.log(s.punti / massimo) / Math.LN2)) + ". " : "") + testo;
+    }
+    dove.textContent = testo;
+    dove.className = troppi ? "nota avviso" : "nota";
+  }
+
   function mostraScelta(posto) {
     var s = scelte[posto.chiave];
     el("nome-" + posto.chiave).textContent = s
@@ -111,15 +182,32 @@
       : "nessun file scelto";
     el("nome-" + posto.chiave).className = s ? "scelto" : "nota";
     el("togli-" + posto.chiave).hidden = !s;
+    if (posto.chiave === "nuvola") {
+      if (s && !s.punti) {
+        if (s.file) {
+          contaPuntiLas(s.file).then(function (n) {
+            if (n && scelte.nuvola === s) { s.punti = n; mostraLimiteNuvola(); }
+          });
+        } else if (s.byte) {             // file del progetto: in media 33 byte per punto nei LAS di RealWorks
+          s.punti = Math.round(s.byte / 33);
+          s.punti_stimati = true;
+        }
+      }
+      mostraLimiteNuvola();
+    }
     abilitaAzioni();
   }
 
   function abilitaAzioni() {
-    var pronte = POSTI.slice(0, 3).every(function (p) { return !!scelte[p.chiave]; });
+    var quante = POSTI.slice(0, 3).filter(function (p) { return !!scelte[p.chiave]; }).length;
+    // Si parte con le tre slice (con o senza nuvola), oppure con la sola nuvola: le sezioni si ricavano da quella.
+    var soloNuvola = quante === 0 && !!scelte.nuvola;
+    var pronte = quante === 3 || soloNuvola;
     el("avvia").disabled = inCorso || !pronte;
     el("scarica").disabled = inCorso || !risultato;
     el("salva").disabled = inCorso || !risultato;
-    el("senza-nuvola").hidden = !pronte || !!scelte.nuvola;
+    el("senza-nuvola").hidden = quante !== 3 || !!scelte.nuvola;
+    el("solo-nuvola").hidden = !soloNuvola;
   }
 
   function scegliDalComputer(posto, file) {
@@ -843,6 +931,7 @@
           tipo: "avvia",
           versione: VERSIONE,
           parametri: parametri,
+          massimo_punti: massimoPunti(),
           // Al worker vanno i file del computer cosi' come sono; per quelli del progetto solo nome e dimensione:
           // l'indirizzo temporaneo lo chiede lui al momento di scaricare.
           sorgenti: sorgenti.map(function (s) {
@@ -877,8 +966,28 @@
     var l = r.layer || {};
     var ap = r.aperture || [];
     riga("Versione dell'algoritmo", r.versione || "");
-    riga("Quote delle slice", (r.quote || []).map(function (q) { return q.toFixed(2) + " m"; }).join(", "));
-    riga("Nuvola campionata", r.con_volume ? "usata per togliere i falsi muri" : "non usata");
+    var h = r.altezze;
+    function metri(v) { return Number(v).toFixed(2).replace(".", ",") + " m"; }
+    if (r.dalla_nuvola && h) {
+      var trovate = ["pavimento a quota " + metri(h.pavimento)];
+      if (h.soffitto !== null && h.soffitto !== undefined) {
+        trovate.push(h.soffitto_max - h.soffitto_min >= 0.15
+          ? "soffitti fra " + metri(h.soffitto_min) + " e " + metri(h.soffitto_max) + " dal pavimento"
+          : "soffitti a " + metri(h.soffitto) + " dal pavimento");
+      }
+      var porte = (h.architravi || []).filter(function (z) { return z >= 1.8 && z <= 2.6; });
+      trovate.push(porte.length ? "architravi delle porte a " + metri(porte[0]) : "architravi delle porte non riconosciuti");
+      trovate.push((h.davanzali || []).length ? "davanzali a " + metri(h.davanzali[0]) : "davanzali non riconosciuti");
+      riga("Altezze trovate nella nuvola", trovate.join("; "));
+      var nomi = ["bassa", "media", "alta"];
+      riga("Sezioni tagliate dalla nuvola (spesse " + Math.round(h.spessore * 100) + " cm)",
+        h.quote.map(function (q, i) { return nomi[i] + " a " + metri(q) + " dal pavimento: " + h.motivi[i]; }).join("; "));
+    } else {
+      riga("Quote delle slice", (r.quote || []).map(function (q) { return q.toFixed(2) + " m"; }).join(", "));
+    }
+    riga("Nuvola campionata", (r.con_volume ? "usata per togliere i falsi muri" : "non usata") +
+      (r.punti_nuvola ? "; " + Number(r.punti_nuvola).toLocaleString("it-IT") + " punti" +
+        (r.diradata > 1 ? " (diradata: un punto ogni " + r.diradata + ")" : "") : ""));
     riga("Modo di calcolo", r.regolare ? "edificio regolare: muri ricostruiti dagli spessori del questionario"
       : "percorso normale" + (el("q-regolare").checked ? " (per l'edificio regolare servono tre slice, la nuvola campionata e gli spessori)" : ""));
     riga("Layer MURI", (l.MURI || 0) + " polilinee; spessori: " + conta(r.spessori || [], "cm"));
@@ -1026,7 +1135,14 @@
       riga.appendChild(nome);
       riga.appendChild(azioni);
       dove.appendChild(riga);
+      if (posto.chiave === "nuvola") {       // accanto alla nuvola: quanti punti puo' avere al massimo
+        var limite = document.createElement("p");
+        limite.id = "limite-nuvola";
+        limite.className = "nota";
+        dove.appendChild(limite);
+      }
     });
+    mostraLimiteNuvola();
   }
 
   function avviaInterfaccia() {

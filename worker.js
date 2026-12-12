@@ -3,6 +3,9 @@
  *
  * Gira in un thread separato, cosi' la pagina resta reattiva. Fa tre cose:
  *   1. legge le slice (DXF di punti) e la nuvola campionata (LAS) un pezzo alla volta;
+ *      la nuvola resta divisa in pezzi da 2 milioni di punti (12 byte per punto) e, se supera il massimo
+ *      indicato dalla pagina, viene diradata in modo uniforme mentre si legge;
+ *      senza slice basta la nuvola: Python analizza le altezze dell'edificio e taglia da solo le tre sezioni;
  *   2. avvia Python nel browser (Pyodide, con numpy e scipy) e carica il codice della cartella py/;
  *   3. lancia l'algoritmo e restituisce il DXF alla pagina.
  * I file del progetto Trimble Connect vengono scaricati dagli indirizzi temporanei che la pagina
@@ -98,21 +101,31 @@ async function elabora(m) {
     dico("log", { testo: s.nome + ": " + r.punti.toLocaleString("it-IT") + " punti, quota " + r.xyz[2].toFixed(2) + " m" });
     slice.push(r.xyz);
   }
-  if (!slice.length) throw new Error("Nessuna slice da elaborare.");
+  if (!slice.length && !m.sorgenti[3]) throw new Error("Servono le tre slice oppure la nuvola campionata.");
 
   var nuvola = null;
+  var diradata = 1;
   var sn = m.sorgenti[3];
   if (sn) {
     dico("stato", { testo: "Lettura di " + sn.nome + "…" });
     var an = await apri(sn, 3);
-    var limiti = { xmin: area.xmin - MARGINE, xmax: area.xmax + MARGINE, ymin: area.ymin - MARGINE, ymax: area.ymax + MARGINE };
-    var rn = await Lettori.leggiLas(an.flusso, limiti, avanzamentoLettura(an.byte));
+    // Senza slice non c'e' un'area da ritagliare: si tiene tutta la nuvola e le sezioni le taglia Python.
+    var limiti = area ? { xmin: area.xmin - MARGINE, xmax: area.xmax + MARGINE, ymin: area.ymin - MARGINE, ymax: area.ymax + MARGINE } : null;
+    var rn = await Lettori.leggiLas(an.flusso, limiti, avanzamentoLettura(an.byte), { massimo: m.massimo_punti || 0 });
     dico("log", { testo: sn.nome + ": LAS " + rn.intestazione.versione + ", " + rn.letti.toLocaleString("it-IT") +
-      " punti, " + rn.tenuti.toLocaleString("it-IT") + " nell'area delle slice (" + megabyte(rn.xyz.byteLength) + ")" });
-    if (rn.tenuti < 1000) {
-      throw new Error(sn.nome + ": quasi nessun punto cade nell'area delle slice. La nuvola deve essere nello stesso sistema di coordinate (UCS) delle slice.");
+      " punti, " + rn.tenuti.toLocaleString("it-IT") + (area ? " nell'area delle slice (" : " tenuti (") + megabyte(12 * rn.tenuti) + ")" });
+    if (rn.passo > 1) {
+      dico("log", { testo: "La nuvola supera il massimo di " + Number(m.massimo_punti).toLocaleString("it-IT") +
+        " punti per questo computer: è stata diradata tenendo un punto ogni " + rn.passo + "." });
     }
-    nuvola = rn.xyz;
+    if (rn.tenuti < 1000) {
+      throw new Error(area
+        ? sn.nome + ": quasi nessun punto cade nell'area delle slice. La nuvola deve essere nello stesso sistema di coordinate (UCS) delle slice."
+        : sn.nome + ": la nuvola contiene meno di 1000 punti.");
+    }
+    if (!area) dico("log", { testo: "Slice non scelte: le tre sezioni vengono ricavate dalla nuvola campionata." });
+    nuvola = rn.pezzi;
+    diradata = rn.passo;
   }
 
   dico("stato", { testo: "Avvio di Python nel browser (la prima volta scarica alcune decine di MB)…" });
@@ -124,16 +137,24 @@ async function elabora(m) {
     if (vecchi[i] !== "." && vecchi[i] !== "..") py.FS.unlink("/dati/" + vecchi[i]);
   }
   for (var j = 0; j < slice.length; j++) py.FS.writeFile("/dati/slice_" + j + ".bin", comeByte(slice[j]));
-  if (nuvola) py.FS.writeFile("/dati/volume.bin", comeByte(nuvola));
+  // La nuvola resta a pezzi: ogni pezzo passa a Pyodide senza essere copiato e Python li legge uno alla volta.
+  for (var q = 0; nuvola && q < nuvola.length; q++) {
+    py.FS.writeFile("/dati/volume_" + ("000" + q).slice(-4) + ".bin", comeByte(nuvola[q]), { canOwn: true });
+    nuvola[q] = null;
+  }
   slice = null;
   nuvola = null;
 
-  dico("stato", { testo: "Elaborazione: muri, aperture, controllo sulla nuvola…" });
+  dico("stato", { testo: m.sorgenti[0] ? "Elaborazione: muri, aperture, controllo sulla nuvola…"
+    : "Elaborazione: analisi delle altezze, taglio delle sezioni, muri, aperture…" });
   self.registraPy = function (testo) { dico("log", { testo: String(testo) }); };
   py.globals.set("parametri_json", JSON.stringify(m.parametri || {}));
   var riepilogo = await py.runPythonAsync(
     "import js, esegui_browser\n" +
-    "esegui_browser.esegui('/dati', parametri_json, log=lambda *a: js.registraPy(' '.join(str(x) for x in a)))\n");
+    "esegui_browser.esegui('/dati', parametri_json, log=lambda *a: js.registraPy(' '.join(str(x) for x in a)), libera=True)\n");
+  var esito = JSON.parse(String(riepilogo));
+  esito.diradata = diradata;
+  riepilogo = JSON.stringify(esito);
   var dxf = py.FS.readFile("/dati/risultato.dxf");
   var uscita = dxf.buffer.slice(dxf.byteOffset, dxf.byteOffset + dxf.byteLength);
   postMessage({ tipo: "finito", riepilogo: String(riepilogo), dxf: uscita }, [uscita]);
@@ -145,7 +166,7 @@ function messaggioChiaro(errore) {
   var righe = testo.trim().split("\n");
   var ultima = righe[righe.length - 1].replace(/^(ValueError|RuntimeError|Exception):\s*/, "");
   if (/MemoryError|out of memory|Out of memory/i.test(testo)) {
-    ultima = "Memoria del browser insufficiente per questi file. Prova con una nuvola campionata più rada, oppure usa il programma sul computer (vedi LEGGIMI).";
+    ultima = "Memoria del browser insufficiente per questi file. Chiudi le altre schede e riprova; se non basta usa una nuvola campionata più rada, oppure il programma sul computer (vedi LEGGIMI).";
   }
   return { messaggio: "Elaborazione non riuscita: " + ultima, dettaglio: testo };
 }
