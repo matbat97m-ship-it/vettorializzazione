@@ -14,13 +14,18 @@ class Volume:
         self.nz = int(np.ceil((z_max - z_min) / dz))
         self.vox = np.zeros((self.n[0], self.n[1], self.nz), bool)
         self.punti = 0
-        for i in range(0, len(xyz), 1_000_000):           # a blocchi: poca memoria in piu'
-            b = np.asarray(xyz[i:i + 1_000_000], np.float64)
-            ij = np.floor((b[:, :2] - self.o) / passo).astype(np.int32)
-            k = np.floor((b[:, 2] - z_min) / dz).astype(np.int32)
-            m = (ij >= 0).all(1) & (ij < self.n).all(1) & (k >= 0) & (k < self.nz)
-            self.vox[ij[m, 0], ij[m, 1], k[m]] = True
-            self.punti += int(m.sum())
+        # xyz: una matrice, oppure una sequenza di matrici (la nuvola letta a pezzi, senza tenerla tutta in memoria)
+        pezzi = [xyz] if isinstance(xyz, np.ndarray) else xyz
+        self.letti = 0
+        for pezzo in pezzi:
+            self.letti += len(pezzo)
+            for i in range(0, len(pezzo), 1_000_000):     # a blocchi: poca memoria in piu'
+                b = np.asarray(pezzo[i:i + 1_000_000], np.float64)
+                ij = np.floor((b[:, :2] - self.o) / passo).astype(np.int32)
+                k = np.floor((b[:, 2] - z_min) / dz).astype(np.int32)
+                m = (ij >= 0).all(1) & (ij < self.n).all(1) & (k >= 0) & (k < self.nz)
+                self.vox[ij[m, 0], ij[m, 1], k[m]] = True
+                self.punti += int(m.sum())
         self.strati = self.vox.sum((0, 1))                # voxel occupati per fascia di quota
 
     def pavimento(self, z_sotto):
@@ -118,3 +123,223 @@ def giudica(v, z_rif, tol=0.40, sopra_min=1.0, distacco_max=2.5, sopra_certo=2.0
     # un macchinario si ferma sotto e sopra ha aria
     vero = v["h_su"] >= vicino - tol or v.get("tetto") or (sale and vicino - v["h_su"] <= distacco_max)
     return bool(vero), float(vicino)
+
+
+def _picchi(h, da, a, minimo=150):
+    """Picchi di un istogramma (indice, peso) fra gli indici da e a: massimi locali della somma su tre livelli
+    che superano il 30% del massimo e 1,6 volte la mediana della zona."""
+    h = np.asarray(h, float)
+    a = min(a, len(h) - 1)
+    if a - da < 2:
+        return []
+    h3 = np.convolve(h, np.ones(3), mode="same")
+    zona = h3[da:a + 1]
+    if zona.max() < minimo:
+        return []
+    soglia = max(1.6 * float(np.median(zona)), 0.3 * float(zona.max()), minimo)
+    out = []
+    for k in range(da, a + 1):
+        if h3[k] >= soglia and h3[k] >= h3[max(k - 3, 0):k + 4].max():
+            j = np.arange(max(k - 1, 0), min(k + 2, len(h)))
+            out.append((float((j * h[j]).sum() / max(h[j].sum(), 1.0)), float(h3[k])))
+    return out
+
+
+def analizza_altezze(V, zp=None, voxel_blocco=3_000_000):
+    """Prima di tagliare le sezioni: legge dalla griglia del volume le altezze dell'edificio.
+    Colonna per colonna (celle di 5 cm) guarda come sono distribuiti i punti in verticale:
+    - stanza: pavimento e soffitto, vuoto in mezzo -> altezza del soffitto in quel punto;
+    - sopra un'apertura: punti dal soffitto in giu' per almeno mezzo metro e poi vuoto -> architrave;
+    - sotto una finestra: punti dal pavimento in su per almeno 30 cm, poi vuoto fino all'architrave -> davanzale;
+    e, fascia per fascia (10 cm), quanti voxel appartengono a tratti verticali lunghi (muri) e quanti a tratti
+    corti (arredi, oggetti, davanzali, architravi, travi): serve a evitare le altezze sporche.
+    Le altezze restituite sono in metri dal pavimento."""
+    dz = V.dz
+    strati = V.strati.astype(float)
+    pieni = np.nonzero(strati > 0.002 * max(1.0, strati.max()))[0]
+    if len(pieni) < 10:
+        raise ValueError("Nella nuvola campionata non si riconoscono pavimento e soffitto")
+    k0, k1 = int(pieni[0]), int(pieni[-1])
+    if zp is None:
+        kf = k0 + int(np.argmax(strati[k0:(k0 + k1) // 2 + 1]))   # pavimento: la fascia piu' piena nella meta' bassa
+        zp = V.z0 + (kf + 0.5) * dz
+    else:
+        kf = V.iz(zp)
+    delta = V.z0 + (kf + 0.5) * dz - zp                    # centro della fascia k: k * dz + delta dal pavimento
+    nzs = k1 - kf + 1
+    m18 = int(round(1.8 / dz))
+    if nzs <= m18 + 3:
+        raise ValueError("La nuvola campionata e' troppo bassa per riconoscere le stanze")
+    nx, ny = V.vox.shape[:2]
+    blocco = max(4, int(voxel_blocco // max(1, ny * nzs)))
+    muri = np.zeros(nzs)
+    corti = np.zeros(nzs)
+    ist_soff = np.zeros(nzs + 1)
+    ist_arch = np.zeros(nzs + 1)
+    ist_dav = np.zeros(nzs + 1)
+    arch_fin = []
+    colonne = 0
+    for i in range(0, nx, blocco):
+        A = V.vox[i:i + blocco, :, kf:k1 + 1]
+        if not A.any():
+            continue
+        A = A.copy()
+        A[:, :, 1:-1] |= A[:, :, :-2] & A[:, :, 2:]        # chiude i buchi di un solo voxel lungo la verticale
+        colonne += int(A.any(2).sum())
+        # lunghezza del tratto verticale a cui appartiene ogni voxel
+        u = np.zeros(A.shape, np.int16)
+        u[:, :, 0] = A[:, :, 0]
+        for k in range(1, nzs):
+            u[:, :, k] = (u[:, :, k - 1] + 1) * A[:, :, k]
+        for k in range(nzs - 2, -1, -1):
+            m = A[:, :, k] & A[:, :, k + 1]
+            u[:, :, k][m] = u[:, :, k + 1][m]
+        muri += (u >= 10).sum((0, 1))
+        corti += ((u > 0) & (u <= 3)).sum((0, 1))
+        del u
+        R = A[:, :, ::-1]
+        ha = A[:, :, m18:].any(2)                          # c'e' qualcosa sopra 1,8 m
+        idx = R.argmax(2)                                  # dall'alto: primo voxel occupato
+        t = nzs - 1 - idx                                  # fascia del soffitto (o della cima del muro)
+        c = np.cumsum(~R, axis=2, dtype=np.int16)
+        f0 = np.take_along_axis(c, idx[:, :, None], 2)
+        corsa = (c == f0).sum(2) - (idx > 0)               # voxel occupati di fila, dal soffitto in giu'
+        del c
+        arch = t - corsa + 1                               # fascia piu' bassa della corsa
+        b0 = A[:, :, :4].argmax(2)                         # corsa dal pavimento in su
+        parte = A[:, :, :4].any(2)
+        cs = np.cumsum(~A, axis=2, dtype=np.int16)
+        g0 = np.take_along_axis(cs, b0[:, :, None], 2)
+        su = (cs == g0).sum(2) - (b0 > 0)
+        del cs
+        dav = b0 + su                                      # prima fascia vuota sopra la corsa dal pavimento
+        stanza = ha & A[:, :, :2].any(2) & (corsa <= 3)    # pavimento e soffitto, niente muro
+        ist_soff += np.bincount(t[stanza], minlength=nzs + 1)[:nzs + 1]
+        # sopra un'apertura: corsa di almeno 30 cm che si ferma sopra 1,6 m, con vuoto sotto
+        cand = ha & (corsa >= 3) & (arch >= int(round(1.6 / dz)))
+        if cand.any():
+            ii, jj = np.nonzero(cand)
+            a = arch[ii, jj]
+            sotto = np.zeros(len(ii), int)
+            for d in range(2, 7):
+                sotto += A[ii, jj, np.clip(a - d, 0, nzs - 1)]
+            ok = sotto <= 1
+            ii, jj, a = ii[ok], jj[ok], a[ok]
+            ist_arch += np.bincount(a, minlength=nzs + 1)[:nzs + 1]
+            s = dav[ii, jj]
+            fin = parte[ii, jj] & (su[ii, jj] >= 3) & (s >= int(round(0.3 / dz))) & (s <= a - 5)
+            # fra davanzale e architrave quasi vuoto (telai e vetri lasciano qualche punto)
+            cu = np.cumsum(A[ii, jj, :], axis=1, dtype=np.int16)
+            dentro = (np.take_along_axis(cu, (a - 1)[:, None], 1)[:, 0]
+                      - np.take_along_axis(cu, np.clip(s, 0, nzs - 1)[:, None], 1)[:, 0])
+            fin &= dentro <= 0.4 * np.maximum(a - 1 - s, 1)
+            ist_dav += np.bincount(s[fin], minlength=nzs + 1)[:nzs + 1]
+            arch_fin.append(a[fin])
+
+    def alt(k):                                            # bordo inferiore della fascia k, dal pavimento
+        return float((k - 0.5) * dz + delta)
+    out = dict(pavimento=float(zp), dz=float(dz), delta=float(delta), fasce=int(nzs), colonne=colonne,
+               area=float(colonne * V.passo ** 2), soffitto_min=None, soffitto=None, soffitto_max=None,
+               soffitti=[], architravi=[], davanzali=[], muri=muri.tolist(), corti=corti.tolist(),
+               cima=float(nzs * dz + delta))
+    tot = ist_soff.sum()
+    if tot >= 200:
+        cum = np.cumsum(ist_soff) / tot
+        q = [int(np.searchsorted(cum, f)) for f in (0.05, 0.5, 0.95)]
+        out.update(soffitto_min=float(q[0] * dz + delta), soffitto=float(q[1] * dz + delta),
+                   soffitto_max=float(q[2] * dz + delta))
+        # altezze di soffitto piu' estese: (altezza, metri quadri)
+        ordine = np.argsort(ist_soff)[::-1]
+        out["soffitti"] = [(float(k * dz + delta), float(ist_soff[k] * V.passo ** 2))
+                           for k in ordine[:4] if ist_soff[k] >= 0.05 * tot]
+    k_alto = int(round(((out["soffitto_min"] or out["cima"]) - 0.2 - delta) / dz))
+    out["architravi"] = [(alt(k), n) for k, n in _picchi(ist_arch, int(round(1.6 / dz)), k_alto)]
+    out["davanzali"] = [(alt(k), n) for k, n in _picchi(ist_dav, int(round(0.3 / dz)), int(round(1.6 / dz)), minimo=100)]
+    out["colonne_architrave"] = int(ist_arch.sum())
+    out["colonne_davanzale"] = int(ist_dav.sum())
+    return out
+
+
+def scegli_sezioni(an, richieste=(None, None, None)):
+    """Dalle altezze trovate sceglie dove tagliare le tre sezioni (metri dal pavimento):
+    - alta: sopra gli architravi delle porte, sotto travi, cassonetti e soffitti;
+    - media: fra davanzali e architravi;
+    - bassa: sotto i davanzali, alla prima altezza in cui i muri si vedono bene.
+    Si parte dalle altezze consuete (0,20 / 1,50 / 2,70 m) e ci si sposta solo dove l'edificio lo richiede:
+    fra le fasce ammesse si scartano quelle sporche (punteggio = voxel di muro meno voxel di oggetti, sotto
+    l'80% della fascia migliore) e si prende la piu' vicina all'altezza consueta.
+    Restituisce (quote, motivi): tre altezze e tre frasi che spiegano la scelta."""
+    dz, delta = an["dz"], an["delta"]
+    n = an["fasce"]
+    h = np.arange(n) * dz + delta
+    punti = np.asarray(an["muri"], float) - np.asarray(an["corti"], float)
+    H = an.get("soffitto_min") or an["cima"]
+    arch = [z for z, _ in an.get("architravi", [])]
+    porte = next((z for z in arch if 1.8 <= z <= 2.6), None)
+    sopra = [z for z in arch if porte is None or z >= porte + 0.4]
+    dav = an.get("davanzali", [])
+    S = max(dav, key=lambda x: x[1])[0] if dav else None
+
+    def scegli(lo, hi, consueta, vietate=()):
+        ok = (h >= lo - 1e-6) & (h <= hi + 1e-6)
+        for z in vietate:
+            ok &= np.abs(h - z) > 0.15
+        k = np.nonzero(ok)[0]
+        if not len(k):
+            return None, False
+        meglio = punti[k].max()
+        buone = k[punti[k] >= meglio - 0.2 * abs(meglio)]
+        j = buone[np.argmin(np.abs(h[buone] - consueta) - 1e-9 * punti[buone])]
+        return float(h[j]), bool(abs(h[j] - consueta) > 0.75 * dz and ok[np.argmin(np.abs(h - consueta))]
+                                 and np.argmin(np.abs(h - consueta)) not in buone)
+
+    quote, motivi = [None, None, None], ["", "", ""]
+    # alta
+    lo = porte + 0.20 if porte is not None else 2.30
+    hi = H - 0.25
+    if richieste[2] is not None:
+        quote[2], motivi[2] = float(richieste[2]), "indicata nel questionario"
+    else:
+        if hi < lo:                                       # soffitti bassi: poco spazio sopra le porte
+            lo = max(1.9, min(lo, hi) - 0.10)
+            hi = max(hi, lo)
+        q, sporca = scegli(lo, hi, 2.70, sopra)
+        if q is None:
+            q, sporca = scegli(lo, hi, 2.70)
+        if q is None:
+            q = float(min(max(2.70, lo), hi))
+        quote[2] = q
+        motivi[2] = ("sopra gli architravi delle porte" if porte is not None else "sopra le porte")
+        motivi[2] += " e sotto travi e soffitti" + (", evitando una fascia con elementi sporgenti" if sporca else "")
+    # media
+    if richieste[1] is not None:
+        quote[1], motivi[1] = float(richieste[1]), "indicata nel questionario"
+    else:
+        lo = S + 0.25 if S is not None else 1.10
+        hi = porte - 0.40 if porte is not None else 1.80
+        hi = min(hi, quote[2] - 0.40)
+        if hi < lo:
+            lo = hi = max(0.6, min((lo + hi) / 2, quote[2] - 0.40))
+        q, sporca = scegli(lo, hi, 1.50)
+        if q is None:
+            q = float(np.clip(1.50, lo, hi))
+        quote[1] = q
+        motivi[1] = ("fra davanzali e architravi" if S is not None and porte is not None else
+                     "sopra i davanzali" if S is not None else "sotto gli architravi" if porte is not None else
+                     "a meta' altezza") + (", evitando una fascia ingombra di oggetti" if sporca else "")
+    # bassa
+    if richieste[0] is not None:
+        quote[0], motivi[0] = float(richieste[0]), "indicata nel questionario"
+    else:
+        hi = min(S - 0.30, 1.0) if S is not None and S >= 0.75 else 1.0
+        hi = min(hi, quote[1] - 0.40)
+        q, sporca = scegli(0.15, max(hi, 0.15), 0.20)
+        if q is None:
+            q = 0.20
+        quote[0] = q
+        sotto = S is not None and S >= 0.75
+        if sporca:
+            motivi[0] = ("sotto i davanzali, " if sotto else "") + "alla prima altezza in cui i muri non sono coperti da oggetti o battiscopa"
+        else:
+            motivi[0] = "sotto i davanzali" if sotto else "vicino al pavimento"
+    return [round(float(q), 2) for q in quote], motivi

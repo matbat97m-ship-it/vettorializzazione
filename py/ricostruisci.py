@@ -95,6 +95,30 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
         else:
             oblique.append((a, b))
 
+    # ---- una faccia vista solo nella sezione alta, con accanto (entro 12 cm) la stessa parete vista piu' in
+    #      basso, e' una cornice, una trave o un cassonetto: il piano del muro e' quello visto piu' in basso ----
+    n_cornici = 0
+    def _quote(f):
+        lq = getattr(f["s"], "lq", None)
+        L_ = max(f["t1"] - f["t0"], 1e-6)
+        return None if lq is None else (lq[qb] / L_, lq[qm] / L_, lq[qa] / L_)
+    tenute = []
+    for f in facce:
+        qf = _quote(f)
+        if qf is not None and max(qf[0], qf[1]) < 0.10 and par.get("togli_cornici", 0):
+            coperto = 0.0
+            for g in facce:
+                qg = _quote(g)
+                if g is f or g["o"] != f["o"] or qg is None or max(qg[0], qg[1]) < 0.25:
+                    continue
+                if 0.02 < abs(g["off"] - f["off"]) <= 0.12:
+                    coperto += max(0.0, min(f["t1"], g["t1"]) - max(f["t0"], g["t0"]))
+            if coperto >= 0.30 * (f["t1"] - f["t0"]):
+                n_cornici += 1
+                continue
+        tenute.append(f)
+    facce = tenute
+
     # ---- allineamento: facce parallele quasi sulla stessa retta vanno sulla stessa retta ------
     at = par.get("allinea_tol", 0.02)
     for o in (0, 1):
@@ -248,10 +272,10 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
                     if frq[qa] < 0.2 and sum(frq[q_] >= 0.2 for q_ in (qm, qb)) < 2:
                         continue                       # vista a una sola quota e non in alto
                     t, nominale = spessore(d)
-                    prove.append((fr + (0.15 if nominale else 0.0) - abs(t - d), q, t, lato))
+                    prove.append((fr + (0.15 if nominale else 0.0) - abs(t - d), q, t, lato, frq[qm]))
         dia = dict(o=f["o"], off=round(f["off"], 3), a0=round(a0, 2), a1=round(a1, 2), prove=[])
         diario.append(dia)
-        for _p, q, t, lato in sorted(prove, reverse=True)[:4]:
+        for _p, q, t, lato, _fm in sorted(prove, reverse=True)[:4]:
             lo, hi = sorted((f["off"], q))
             # tratti in cui non c'e' gia' un muro nello stesso spessore
             tratti = [(a0, a1)]
@@ -281,7 +305,8 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
                 dia["prove"].append((round(q - f["off"], 2), round(_p, 2), "ok"))
                 cm = (lo + hi) / 2
                 f["usi"].append((b0, b1))
-                S.append(dict(o=f["o"], lo=cm - t / 2, hi=cm + t / 2, t0=b0, t1=b1, t=t, ap=[], cert=False, ff=(f, None)))
+                S.append(dict(o=f["o"], lo=cm - t / 2, hi=cm + t / 2, t0=b0, t1=b1, t=t, ap=[], cert=False, ff=(f, None),
+                              meta2=_fm))
                 n_sole += 1
                 fatto = True
             if fatto:
@@ -315,7 +340,10 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
             tratti = [(a0, min(a1, best["t0"])), (max(a0, best["t1"]), a1)]
             for c_ in S:                               # dove c'e' gia' un muro nello stesso spessore non si aggiunge
                 if c_["o"] == f["o"] and min(c_["hi"], best["hi"]) - max(c_["lo"], best["lo"]) > 0.02:
-                    tratti = [x for b0, b1 in tratti for x in ((b0, min(b1, c_["t0"])), (max(b0, c_["t1"]), b1))]
+                    # i pezzi sotto i 30 cm si scartano subito (piu' sotto verrebbero scartati comunque):
+                    # senza questo filtro l'elenco raddoppia a ogni muro incontrato
+                    tratti = [x for b0, b1 in tratti for x in ((b0, min(b1, c_["t0"])), (max(b0, c_["t1"]), b1))
+                              if x[1] - x[0] >= 0.30]
             for b0, b1 in tratti:
                 if b1 - b0 < 0.30:
                     continue
@@ -347,6 +375,44 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
             n_riportati += 1
             break
 
+    # ---- muri allineati: un tratto piu' sottile che sta dentro la linea di un muro piu' grosso, con quel muro
+    #      che prosegue da una parte e dall'altra, non e' un muro a se': e' un telaio, un'anta, una tenda, una
+    #      veletta. Si toglie, e il muro grosso si unisce attraverso (li' di solito c'e' un'apertura) ---------
+    n_assorbiti = 0
+    ponti = []
+    for b in sorted(S, key=lambda s_: s_["t1"] - s_["t0"]):
+        if b["t1"] - b["t0"] > par["apertura_max"] + 0.6:
+            continue
+        lati = [None, None]
+        for a in S:
+            if a is b or a["o"] != b["o"] or a["t"] < b["t"] + 0.10 or a["t1"] - a["t0"] < 0.50:
+                continue
+            if min(a["hi"], b["hi"]) - max(a["lo"], b["lo"]) < 0.5 * b["t"]:
+                continue
+            if abs(a["t1"] - b["t0"]) <= 0.60 or a["t0"] < b["t0"] < a["t1"]:
+                lati[0] = a
+            if abs(a["t0"] - b["t1"]) <= 0.60 or a["t0"] < b["t1"] < a["t1"]:
+                lati[1] = a
+        if lati[0] is None or lati[1] is None or lati[0] is lati[1]:
+            continue
+        a1, a2 = lati
+        if abs(a1["lo"] + a1["hi"] - a2["lo"] - a2["hi"]) / 2 > 0.05 or abs(a1["t"] - a2["t"]) > 0.06:
+            continue
+        # ... a meno che a meta' altezza (dove si disegna la pianta) si vedano tutte e due le sue facce: allora e'
+        # un muro vero, piu' sottile su quel tratto (ad esempio sotto una trave piu' larga)
+        def a_meta(f):
+            if f is None:
+                return False
+            lq = getattr(f["s"], "lq", None)
+            return lq is None or lq[qm] >= 0.25 * (f["t1"] - f["t0"])
+        ff_ = b.get("ff", (None, None))
+        seconda = a_meta(ff_[1]) if ff_[1] is not None else b.get("meta2", 0.0) >= 0.25
+        if a_meta(ff_[0]) and seconda:
+            continue
+        S.remove(b)
+        ponti.append((id(a1), id(a2)))
+        n_assorbiti += 1
+
     # ---- fusione dei tratti dello stesso muro (anche attraverso un'apertura, se il muro la scavalca) ----
     cambiato = True
     while cambiato:
@@ -354,14 +420,15 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
         for i in range(len(S)):
             for j in range(i + 1, len(S)):
                 a, b = S[i], S[j]
-                if a["o"] != b["o"] or abs(a["t"] - b["t"]) > 0.035:
+                ponte = (id(a), id(b)) in ponti or (id(b), id(a)) in ponti
+                if a["o"] != b["o"] or abs(a["t"] - b["t"]) > (0.06 if ponte else 0.035):
                     continue
-                if abs(a["lo"] + a["hi"] - b["lo"] - b["hi"]) / 2 > (par.get("unisci_asse", 0.03) if abs(a["t"] - b["t"]) < 1e-6 else 0.03):
+                if abs(a["lo"] + a["hi"] - b["lo"] - b["hi"]) / 2 > (0.05 if ponte else par.get("unisci_asse", 0.03) if abs(a["t"] - b["t"]) < 1e-6 else 0.03):
                     continue
                 g0, g1 = min(a["t1"], b["t1"]), max(a["t0"], b["t0"])
                 if g1 - g0 > 12.0:
                     continue
-                if g1 - g0 > 0.60 and not scavalcato(a, g0, g1, 0.5 if g1 - g0 <= par["apertura_max"] + 0.2 else 0.65):
+                if g1 - g0 > 0.60 and not ponte and not scavalcato(a, g0, g1, 0.5 if g1 - g0 <= par["apertura_max"] + 0.2 else 0.65):
                     continue
                 if g1 - g0 > 0.60 and any(c_["o"] != a["o"] and g0 < (c_["lo"] + c_["hi"]) / 2 < g1
                                           and c_["t0"] < a["lo"] and c_["t1"] > a["hi"] for c_ in S):
@@ -379,6 +446,7 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
                 t = lungo["t"]
                 a.update(lo=c - t / 2, hi=c + t / 2, t=t, t0=min(a["t0"], b["t0"]), t1=max(a["t1"], b["t1"]),
                          cert=a["cert"] or b["cert"])
+                ponti = [(id(a) if x == id(b) else x, id(a) if y == id(b) else y) for x, y in ponti]
                 S.pop(j)
                 cambiato = True
                 break
@@ -406,6 +474,12 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
         fermi.append(b)
 
     # ---- incroci: ogni testata va ad appoggiarsi al muro perpendicolare vicino ----------------
+    # Innesto a T: il muro b prosegue oltre il muro a da tutte e due le parti, e a si ferma sulla sua faccia vicina.
+    # Spigolo a L: b finisce dentro lo spessore di a (o poco oltre): a arriva alla faccia lontana di b, e b fa lo
+    # stesso con a, cosi' il quadrato dello spigolo resta pieno. La regola guarda le misure di partenza ed e' la
+    # stessa per i due muri: prima ognuno vedeva l'altro "passante" e tutti e due si ritiravano, lasciando lo
+    # spigolo vuoto (spigoli dei muri perimetrali).
+    oltre = par.get("spigolo_oltre", 0.12)
     nuovi = [[s["t0"], s["t1"]] for s in S]
     for i, a in enumerate(S):
         for k, fine in ((0, a["t0"]), (1, a["t1"])):
@@ -424,10 +498,9 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
             if best is None:
                 continue
             b = best[1]
-            finisce = (a["lo"] - reach <= b["t0"] <= a["hi"] + reach) or (a["lo"] - reach <= b["t1"] <= a["hi"] + reach)
-            passa = b["t0"] <= a["lo"] + 0.02 and b["t1"] >= a["hi"] - 0.02
+            passa = b["t0"] < a["lo"] - oltre and b["t1"] > a["hi"] + oltre
             vicino, lontano = (b["lo"], b["hi"]) if k == 1 else (b["hi"], b["lo"])
-            nuovi[i][k] = lontano if (finisce and not passa) else vicino
+            nuovi[i][k] = vicino if passa else lontano
     for s, (t0, t1) in zip(S, nuovi):
         if t1 - t0 > 0.05:
             s["t0"], s["t1"] = t0, t1
@@ -439,6 +512,10 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
     for a in sorted(S, key=lambda s_: s_["t0"] - s_["t1"]):
         for k in (0, 1):
             fine = a["t1"] if k else a["t0"]
+            # una testata che gia' poggia su un muro perpendicolare (innesto o spigolo) non e' libera: non si prolunga
+            if any(b["o"] != a["o"] and b["lo"] - 0.06 <= fine <= b["hi"] + 0.06
+                   and b["t0"] <= a["hi"] + 0.06 and b["t1"] >= a["lo"] - 0.06 for b in S):
+                continue
             best = None
             for b in S:
                 if b["o"] == a["o"] or b["t0"] > a["lo"] + 0.05 or b["t1"] < a["hi"] - 0.05:
@@ -485,6 +562,7 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
         return out
 
     da_togliere = []
+    debug = []
     ap_min = max(par["apertura_min"], 0.55)
     h_dav = par.get("altezza_davanzale")
     z_fin = (h_dav - 0.15, h_dav + 0.15) if h_dav else (0.40, 1.30)
@@ -514,6 +592,10 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
                 I = V._col(vol["origine"] + xy)
                 Pv[k] = I[:, V.iz(zp - 0.10):V.iz(zp + 0.10) + 1].any(1)
                 Dv[k] = I[:, V.iz(zp + z_fin[0]):V.iz(zp + z_fin[1]) + 1].any(1)
+            if par.get("debug_ap") is not None:
+                debug.append(dict(s=dict(o=s["o"], lo=s["lo"], hi=s["hi"], t0=s["t0"], t1=s["t1"], t=s["t"]),
+                                  pv=Pv.mean(0), dv=Dv.mean(0), occ={q_: occ[q_].copy() for q_ in occ},
+                                  f0=_occ(pts[qm][0], s["t0"], nb), f1=_occ(pts[qm][1], s["t0"], nb)))
             porta = Pv.mean(0) >= 0.6                  # il pavimento si vede attraverso lo spessore
             # ... ma non e' una porta dove a meta' altezza ci sono tutte e due le facce del muro
             porta &= ~(_occ(pts[qm][0], s["t0"], nb) & _occ(pts[qm][1], s["t0"], nb))
@@ -553,7 +635,14 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
                     sx, dx = pf[pf < cen], pf[pf > cen]
                     a0 = float(sx.max()) if len(sx) else s["t0"]
                     b0 = float(dx.min()) if len(dx) else s["t1"]
-                    if b0 - a0 >= 0.40 and a0 >= ta - 0.25 and b0 <= tb + 0.25:
+                    if b0 - a0 < 0.40:
+                        continue
+                    if genere == "PORTA":
+                        if a0 >= ta - 0.25 and b0 <= tb + 0.25:
+                            varchi.append((a0, b0))
+                    # finestra: davanzale e telaio si vedono spesso solo su una parte della larghezza; vale il
+                    # varco nella faccia che contiene quel tratto, se non e' una faccia che manca per metri
+                    elif a0 <= ta + 0.15 and b0 >= tb - 0.15 and b0 - a0 <= min(par["apertura_max"], tb - ta + 1.5):
                         varchi.append((a0, b0))
             agg, nome = False, genere
             noms = [(v, kk) for kk, v in nom_ap.items() if kk.startswith(genere)]
@@ -590,6 +679,70 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
             if a0 - t > 0.02:
                 R.append((t, a0, s["lo"], s["hi"]) if s["o"] == 0 else (s["lo"], s["hi"], t, a0))
             t = max(t, b0)
+    # ---- lati esterni senza punti: se appena fuori c'e' una retta parallela vista a due quote, la faccia e' li'
+    #      (gradini della facciata, dove il muro esterno e' piu' grosso del tramezzo che lo prosegue) -----------
+    n_esterni = 0
+    esterni = []
+    if R and vol is not None and par.get("lati_esterni", 1):
+        def dentro_muro(u_, v_):
+            return any(x0 < u_ < x1 and y0 < v_ < y1 for x0, x1, y0, y1 in R)
+
+        aggiunte = []
+        for (p0, p1) in _contorno(R):
+            o = 0 if abs(p1[0] - p0[0]) > abs(p1[1] - p0[1]) else 1
+            cst = p0[1 - o]
+            a0, a1 = sorted((p0[o], p1[o]))
+            if a1 - a0 < 0.40:
+                continue
+            tm = (a0 + a1) / 2
+            su = dentro_muro(*((tm, cst + 0.01) if o == 0 else (cst + 0.01, tm)))
+            giu = dentro_muro(*((tm, cst - 0.01) if o == 0 else (cst - 0.01, tm)))
+            if su == giu:
+                continue
+            verso = -1.0 if su else 1.0                # fuori dal muro
+            nb = max(1, int((a1 - a0) / PASSO))
+            c, r = UV[:, 1 - o], UV[:, o]
+            lungo = (r >= a0) & (r <= a1)
+            vuoti = ~_occ(r[lungo & (np.abs(c - cst) <= 0.02)], a0, nb)
+            i = 0
+            while i < nb:
+                if not vuoti[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < nb and vuoti[j]:
+                    j += 1
+                b0, b1 = a0 + i * PASSO, (a1 if j >= nb else a0 + j * PASSO)
+                i = j
+                if b1 - b0 < 0.40:
+                    continue
+                q_est = cst + verso * 0.40                # fuori dall'edificio: li' il pavimento non si vede
+                if _pav(o, q_est, q_est, b0, b1).mean() > 0.10:
+                    continue
+                nb2 = max(1, int((b1 - b0) / PASSO))
+                tratto = (r >= b0) & (r <= b1)
+                best = None
+                for d in np.arange(0.04, 0.255, 0.01):
+                    q = cst + verso * d
+                    mq = tratto & (np.abs(c - q) <= 0.015)
+                    fr = float(_occ(r[mq], b0, nb2).mean())
+                    if fr < 0.35:
+                        continue
+                    quote = sum(float(_occ(r[mq & (Qi == q_)], b0, nb2).mean()) >= 0.2 for q_ in (qa, qm, qb))
+                    if quote < 2:
+                        continue
+                    lo_, hi_ = sorted((cst + verso * 0.02, q - verso * 0.02))
+                    if hi_ - lo_ > 0.01 and _occ(r[tratto & (c > lo_) & (c < hi_)], b0, nb2).mean() > 0.3:
+                        continue
+                    if best is None or fr > best[0] + 0.05:
+                        best = (fr, q)
+                if best is None:
+                    continue
+                lo_, hi_ = sorted((cst, best[1]))
+                aggiunte.append((b0, b1, lo_, hi_) if o == 0 else (lo_, hi_, b0, b1))
+                n_esterni += 1
+        R += aggiunte
+        esterni = [(fuori(x0, y0), fuori(x1, y1)) for x0, x1, y0, y1 in aggiunte]
     linee = [(fuori(*a), fuori(*b)) for a, b in _contorno(R)] if R else []
     # facce di muro rimaste senza spessore: restano come linee singole
     n_contorno = len(linee)
@@ -610,7 +763,14 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
                 linee.append((fuori(a0, f["off"]), fuori(a1, f["off"])) if f["o"] == 0
                              else (fuori(f["off"], a0), fuori(f["off"], a1)))
                 n_singole += 1
-    linee += oblique
+    for a_, b_ in oblique:                          # una linea obliqua dentro la fascia di un muro (telai, tende) non si disegna
+        ma, mb = np.asarray(a_, float) @ e, np.asarray(a_, float) @ n
+        na, nb_ = np.asarray(b_, float) @ e, np.asarray(b_, float) @ n
+        um, vm = (ma + na) / 2, (mb + nb_) / 2
+        if any((s_["t0"] <= (um if s_["o"] == 0 else vm) <= s_["t1"])
+               and (s_["lo"] - 0.10 <= (vm if s_["o"] == 0 else um) <= s_["hi"] + 0.10) for s_ in S):
+            continue
+        linee.append((a_, b_))
 
     # ---- riseghe: un lato corto che collega due tratti paralleli della stessa parete ----------
     riseghe = []
@@ -633,7 +793,8 @@ def ricostruisci(segs, E, N, P, Qi, qa, qm, qb, par, nom_muri, nom_ap, log=print
                                     min=np.minimum(p, q) - 0.06, max=np.maximum(p, q) + 0.06))
     log(f"  muri per spessore: {len(facce)} facce, {n_coppie} coppie, {n_sole} seconde facce cercate nei punti, "
         f"{len(S)} muri ({n_prolungati} prolungati fino al muro che incontrano, {n_allineati} facce sole completate "
-        f"con lo spessore del muro allineato, {n_riallineati} riallineati, {n_deboli} facce scartate perche' viste "
-        f"a una sola quota), {n_singole} facce senza spessore, {len(aperture)} aperture, {len(riseghe)} riseghe")
+        f"con lo spessore del muro allineato, {n_esterni} lati esterni portati sulla faccia vista da fuori, {n_assorbiti} tratti sottili assorbiti dal muro "
+        f"in cui stanno, "
+        f"{n_deboli} facce scartate perche' viste a una sola quota, {n_cornici} cornici o travi scartate), {n_singole} facce senza spessore, {len(aperture)} aperture, {len(riseghe)} riseghe")
     return dict(linee=linee, aperture=aperture, riseghe=riseghe, muri=S, n_contorno=n_contorno,
-                telaio=(e, n), diario=diario, facce=facce)
+                telaio=(e, n), diario=diario, facce=facce, debug=debug, esterni=esterni)

@@ -82,7 +82,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-VERSIONE = "0.6"
+VERSIONE = "0.8"
 
 NOMINALI_MURI = [  # (chiave, etichetta, nome interno)
     ("muro_1", "Spessore muro 1", "MURO_1"),
@@ -391,6 +391,165 @@ class Alert:
 # --------------------------------------------------------------------------
 # Algoritmo
 # --------------------------------------------------------------------------
+def _sorgente(nuvola):
+    """La nuvola puo' arrivare come matrice XYZ, come lista di matrici oppure come funzione che restituisce
+    un iteratore di matrici (la nuvola letta a pezzi dal disco, senza tenerla tutta in memoria)."""
+    if callable(nuvola):
+        return nuvola
+    if isinstance(nuvola, np.ndarray):
+        return lambda: iter([nuvola])
+    return lambda: iter(nuvola)
+
+
+def _blocchi(sorgente, passo=1_000_000):
+    for pezzo in sorgente():
+        for i in range(0, len(pezzo), passo):
+            yield pezzo[i:i + passo]
+
+
+def prepara_dalla_nuvola(nuvola, par, log=print):
+    """Senza slice: analizza la nuvola campionata e taglia da sola le tre sezioni.
+    1. quote: pavimento (lo strato orizzontale piu' denso nella meta' bassa) e cima della nuvola;
+    2. pianta: ingombro dei punti fra 10 cm e 3,5 m dal pavimento;
+    3. volume: griglia a voxel (5 x 5 x 10 cm) allineata al pavimento;
+    4. altezze: soffitti delle stanze, architravi, davanzali, fasce pulite e fasce sporche (volume.analizza_altezze);
+    5. scelta delle tre altezze di taglio (volume.scegli_sezioni), salvo quelle indicate nei parametri;
+    6. taglio delle tre sezioni.
+    La nuvola viene letta un pezzo alla volta, piu' volte: in memoria restano solo la griglia e le sezioni.
+    Restituisce (slices, volume, info)."""
+    import volume as VO
+    sorgente = _sorgente(nuvola)
+    # 1. istogramma delle quote a passi di 2 cm
+    passo = 0.02
+    base, ist, n = None, np.zeros(0, np.int64), 0
+    xy_lo, xy_hi = np.array([np.inf, np.inf]), np.array([-np.inf, -np.inf])
+    for b in _blocchi(sorgente):
+        if not len(b):
+            continue
+        # np.intp: in Pyodide (32 bit) np.bincount non accetta indici a 64 bit
+        k = np.floor(np.clip(np.asarray(b[:, 2], np.float64), -2000.0, 2000.0) / passo).astype(np.intp)
+        k0, k1 = int(k.min()), int(k.max())
+        if base is None:
+            base, ist = k0, np.zeros(k1 - k0 + 1, np.int64)
+        if k0 < base:
+            ist = np.concatenate([np.zeros(base - k0, np.int64), ist])
+            base = k0
+        if k1 >= base + len(ist):
+            ist = np.concatenate([ist, np.zeros(k1 - base - len(ist) + 1, np.int64)])
+        ist += np.bincount(k - base, minlength=len(ist))
+        xy = np.asarray(b[:, :2], np.float64)
+        xy_lo, xy_hi = np.minimum(xy_lo, xy.min(0)), np.maximum(xy_hi, xy.max(0))
+        n += len(b)
+    if n < 1000:
+        raise ValueError("La nuvola campionata contiene meno di 1000 punti")
+    cum = np.cumsum(ist) / n
+    i_lo, i_hi = int(np.searchsorted(cum, 0.005)), int(np.searchsorted(cum, 0.995))
+    h3 = np.convolve(ist.astype(float), np.ones(3), mode="same")
+    meta = (i_lo + i_hi) // 2
+    if meta <= i_lo or h3[i_lo:meta + 1].max() <= 0:
+        raise ValueError("Nella nuvola campionata non si riconosce il pavimento")
+    j = i_lo + int(h3[i_lo:meta + 1].argmax())
+    jj = np.arange(max(j - 1, 0), min(j + 2, len(ist)))
+    zp = float(((jj + base + 0.5) * passo * ist[jj]).sum() / max(ist[jj].sum(), 1))
+    z_cima = float((int(np.searchsorted(cum, 0.999)) + base + 1) * passo)
+    z_cima = min(z_cima, zp + 30.0)
+    if z_cima < zp + 2.2:
+        raise ValueError("La nuvola campionata e' alta meno di 2,2 m sopra il pavimento: non si riconoscono le stanze")
+    # 2. ingombro in pianta: celle di 1 m con almeno 20 punti nella fascia dei muri (i punti isolati non contano)
+    xy_lo = np.maximum(xy_lo, xy_lo.clip(-5000, 5000))
+    span = np.minimum(xy_hi - xy_lo, 4000.0)
+    nc = np.maximum(1, np.ceil(span).astype(int) + 1)
+    celle = np.zeros(int(nc[0]) * int(nc[1]), np.int64)
+    for b in _blocchi(sorgente):
+        z = np.asarray(b[:, 2], np.float64)
+        m = (z >= zp + 0.10) & (z <= min(z_cima, zp + 3.5))
+        if not m.any():
+            continue
+        c = np.floor(np.asarray(b[m, :2], np.float64) - xy_lo).astype(np.intp)
+        ok = (c >= 0).all(1) & (c < nc).all(1)
+        celle += np.bincount(c[ok, 0] * int(nc[1]) + c[ok, 1], minlength=len(celle))
+    piene = np.nonzero(celle.reshape(int(nc[0]), int(nc[1])) >= 20)
+    if not len(piene[0]):
+        raise ValueError("Nella nuvola campionata non si riconoscono i muri")
+    lo = xy_lo + np.array([piene[0].min(), piene[1].min()], float)
+    hi = xy_lo + np.array([piene[0].max() + 1, piene[1].max() + 1], float)
+    dz = 0.10
+    z_min = zp - dz / 2 - 10 * dz                         # il pavimento sta al centro di una fascia
+    z_max = z_cima + 0.5
+    colonne = float(np.prod(np.ceil((hi - lo + 2.0) / 0.05)))
+    if colonne * (z_max - z_min) / dz > 6e8:
+        raise ValueError(f"La nuvola campionata copre un'area troppo grande ({hi[0] - lo[0]:.0f} x {hi[1] - lo[1]:.0f} m): "
+                         "ritaglia la nuvola attorno al piano da disegnare")
+    # 3. volume
+    vol = VO.Volume(_blocchi(sorgente), lo, hi, dz=dz, z_min=z_min, z_max=z_max)
+    log(f"nuvola campionata: {n:,} punti letti, {vol.punti:,} usati; pianta di {hi[0] - lo[0]:.0f} x {hi[1] - lo[1]:.0f} m")
+    # 4. altezze dell'edificio
+    an = VO.analizza_altezze(vol, zp=zp)
+
+    def m2(v):
+        return f"{v:.2f}"
+    righe = [f"pavimento a quota {zp:.2f} m"]
+    if an["soffitto"] is not None:
+        if an["soffitto_max"] - an["soffitto_min"] >= 0.15:
+            righe.append(f"soffitti fra {m2(an['soffitto_min'])} e {m2(an['soffitto_max'])} m dal pavimento "
+                         f"(meta' della superficie sotto {m2(an['soffitto'])} m)")
+        else:
+            righe.append(f"soffitti a {m2(an['soffitto'])} m dal pavimento")
+    else:
+        righe.append("soffitti non riconosciuti")
+    porte = [z for z, _ in an["architravi"] if 1.8 <= z <= 2.6]
+    altri = [z for z, _ in an["architravi"] if not porte or z >= porte[0] + 0.4]
+    righe.append(f"architravi delle porte a {m2(porte[0])} m" if porte else "architravi delle porte non riconosciuti")
+    if altri:
+        righe.append("altri architravi o travi a " + ", ".join(m2(z) for z in altri[:3]) + " m")
+    if an["davanzali"]:
+        righe.append("davanzali a " + ", ".join(m2(z) for z, _ in sorted(an["davanzali"], key=lambda x: -x[1])[:2]) + " m")
+    else:
+        righe.append("davanzali non riconosciuti")
+    log("analisi delle altezze: " + "; ".join(righe))
+    # 5. altezze di taglio
+    richieste = tuple(par.get(k) for k in ("sezione_bassa", "sezione_media", "sezione_alta"))
+    quote, motivi = VO.scegli_sezioni(an, richieste)
+    if not (0 < quote[0] < quote[1] < quote[2]):
+        raise ValueError("Le altezze delle tre sezioni devono essere crescenti: bassa, media, alta "
+                         f"(sono {quote[0]:.2f}, {quote[1]:.2f} e {quote[2]:.2f} m)")
+    sp = float(par["sezione_spessore"])
+    log("sezioni tagliate dalla nuvola, spesse %.0f cm: " % (sp * 100)
+        + "; ".join(f"{nome} a {q:.2f} m dal pavimento, {mot}"
+                    for nome, q, mot in zip(("bassa", "media", "alta"), quote, motivi)))
+    # 6. taglio
+    parti = [[], [], []]
+    for b in _blocchi(sorgente):
+        z = np.asarray(b[:, 2], np.float64)
+        for i, q in enumerate(quote):
+            m = np.abs(z - (zp + q)) <= sp / 2
+            if m.any():
+                parti[i].append(np.asarray(b[m], np.float64))
+    out = []
+    for q, pp in zip(quote, parti):
+        P = np.concatenate(pp) if pp else np.zeros((0, 3))
+        if len(P) < 1000:
+            raise ValueError(f"La sezione a {q:.2f} m dal pavimento ha solo {len(P)} punti: controlla le altezze")
+        P[:, 2] = zp + q
+        out.append(P)
+    log("punti nelle sezioni: " + ", ".join(f"{len(P):,}" for P in out))
+    def cm(v):
+        return None if v is None else round(float(v), 2)
+    info = dict(pavimento=round(zp, 3), quote=quote, motivi=motivi, spessore=sp, punti=n,
+                punti_sezioni=[len(P) for P in out],
+                soffitto_min=cm(an["soffitto_min"]), soffitto=cm(an["soffitto"]), soffitto_max=cm(an["soffitto_max"]),
+                architravi=[round(z, 2) for z, _ in an["architravi"]],
+                davanzali=[round(z, 2) for z, _ in an["davanzali"]], automatiche=[r is None for r in richieste])
+    return out, vol, info
+
+
+def slice_dalla_nuvola(xyz, par, log=print):
+    """Tre sezioni orizzontali tagliate dalla nuvola campionata (vedi prepara_dalla_nuvola).
+    Restituisce (lista di tre matrici XYZ, quota del pavimento)."""
+    out, _vol, info = prepara_dalla_nuvola(xyz, par, log)
+    return out, info["pavimento"]
+
+
 def elabora(slices, par, log=print, volume=None):
     """Vettorializza una o piu' slice dello stesso piano (stesso UCS).
 
@@ -3390,6 +3549,12 @@ DEFAULT = dict(
     porta_min=0.65,         # edificio regolare: larghezza minima di una porta [m]
     debole_max=0.5,         # edificio regolare: una faccia vista a una sola quota (non in alto) per meno di cosi' si scarta
     altezza_davanzale=None, # edificio regolare: altezza del davanzale dal pavimento, se nota [m]
+    # sezioni ricavate dalla nuvola campionata, quando le slice non vengono date (altezze dal pavimento)
+    # altezze dal pavimento delle tre sezioni; None = scelte dall'analisi delle altezze dell'edificio
+    sezione_bassa=None,     # sotto i davanzali [m]
+    sezione_media=None,     # fra davanzale e architrave [m]
+    sezione_alta=None,      # sopra porte e finestre e sotto travi e cassonetti [m]
+    sezione_spessore=0.10,  # spessore di ogni sezione [m]
     muri_allineati=0,       # 1 = edificio regolare: muri allineati e ortogonali, ricostruiti dagli spessori nominali
     allinea_tol=0.02,       # facce parallele entro questa distanza vanno sulla stessa retta [m]
     incrocio_max=0.40,      # distanza entro cui la testata di un muro si appoggia al muro perpendicolare [m]
